@@ -99,7 +99,7 @@ enum MathConverter {
     /// Collapses whitespace runs, trims the ends and splits math text into words
     /// and symbols.
     private static func normalize(_ pieces: [Piece]) -> [Piece] {
-        var out = merged(pieces).map { piece -> Piece in
+        var out = merged(resolvingOperatorSpaces(pieces)).map { piece -> Piece in
             switch piece {
             case let .text(text): .text(text.replacing(#/[ \t\n]+/#, with: " "))
             case let .word(text): .word(text.replacing(#/[ \t\n]+/#, with: " "))
@@ -107,10 +107,12 @@ enum MathConverter {
             }
         }
         if let first = out.first {
-            out[0] = first.mapText { String($0.drop(while: { $0 == " " })) }
+            out[0] = first.mapText { String($0.drop(while: { $0 == " " || $0 == "\u{2009}" })) }
         }
         if let last = out.last {
-            out[out.count - 1] = last.mapText { String($0.reversed().drop(while: { $0 == " " }).reversed()) }
+            out[out.count - 1] = last.mapText {
+                String($0.reversed().drop(while: { $0 == " " || $0 == "\u{2009}" }).reversed())
+            }
         }
         out = out.flatMap { piece -> [Piece] in
             if case let .text(text) = piece { return segment(text) }
@@ -136,6 +138,32 @@ enum MathConverter {
             out = [.word(plain(out).replacing(#/ {2,}/#, with: " "))]
         }
         return merged(out).filter { $0 != .text("") && $0 != .word("") }
+    }
+
+    /// Placeholder after an operator name; becomes a small space, after the
+    /// operator's own scripts, when what follows is an operand (`sin x`, `∑ᵢ xᵢ`)
+    /// rather than a bracket (`sin(x)`) or nothing.
+    static let operatorSpace = "\u{E000}"
+
+    private static func resolvingOperatorSpaces(_ pieces: [Piece]) -> [Piece] {
+        var out: [Piece] = []
+        var i = 0
+        while i < pieces.count {
+            guard pieces[i] == .text(operatorSpace) else { out.append(pieces[i]); i += 1; continue }
+            var j = i + 1
+            while j < pieces.count, case .script = pieces[j] { out.append(pieces[j]); j += 1 }
+            let next: Character? = switch j < pieces.count ? pieces[j] : nil {
+            case let .text(text)?, let .word(text)?: text.first
+            default: nil
+            }
+            if let next, !next.isWhitespace, !"([{⟨,;\u{E000}".contains(next), !relations.contains(next),
+               !binaries.contains(next) {
+                // A quarter em: the thin space alone reads as "sinx" at text sizes.
+                out.append(.text("\u{2005}"))
+            }
+            i = j
+        }
+        return out
     }
 
     private static func merged(_ pieces: [Piece]) -> [Piece] {
@@ -204,16 +232,21 @@ enum MathConverter {
             case let .text(text), let .word(text): text
             case let .script(kind, text): (kind == .sup ? "^" : "_") + text
             }
-        }.joined()
+        }.joined().replacing(operatorSpace, with: "")
     }
 
     // MARK: Reader
 
     private struct Unsupported: Error {}
 
+    /// Spacing follows TeX: spaces typed in math are ignored; relations get a space
+    /// on each side, binary operators too unless they are unary (`-5`, `(-x`),
+    /// commas a thin space after, and operator names (`sin`, `max`, `∑`) a thin space
+    /// before what they apply to. Scripts get none of it.
     private struct Reader {
         let chars: [Character]
         var i = 0
+        var scriptDepth = 0
 
         mutating func sequence(closing: Character?) throws -> [Piece] {
             var out: [Piece] = []
@@ -221,6 +254,8 @@ enum MathConverter {
                 let c = chars[i]
                 if let closing, c == closing { i += 1; return out }
                 switch c {
+                case " ", "\t", "\n":
+                    i += 1
                 case "}":
                     throw Unsupported()
                 case "{":
@@ -228,24 +263,64 @@ enum MathConverter {
                     out += try sequence(closing: "}")
                 case "^", "_":
                     i += 1
+                    scriptDepth += 1
                     let script = MathConverter.flatScript(try self.argument())
+                    scriptDepth -= 1
                     if !script.isEmpty { out.append(.script(c == "^" ? .sup : .sub, script)) }
                 case "\\":
-                    out += try command()
+                    let pieces = try command()
+                    if pieces.count == 1, case let .text(symbol) = pieces[0] {
+                        emit(symbol, into: &out)
+                    } else {
+                        out += pieces
+                    }
                 case "&":
                     i += 1; out.append(.text(" "))
                 case "~":
                     i += 1; out.append(.text("\u{00A0}"))
                 case "-":
-                    i += 1; out.append(.text("−"))
+                    i += 1; emit("−", into: &out)
+                case "*":
+                    i += 1; emit("∗", into: &out)
                 case "'":
                     i += 1; out.append(.text("′"))
                 default:
-                    i += 1; out.append(.text(String(c)))
+                    i += 1; emit(String(c), into: &out)
                 }
             }
             if closing != nil { throw Unsupported() }
             return out
+        }
+
+        /// Appends one symbol with the space TeX would put around it.
+        func emit(_ symbol: String, into out: inout [Piece]) {
+            guard scriptDepth == 0 else { out.append(.text(symbol)); return }
+            if MathConverter.operatorNames.contains(symbol) {
+                out += [.text(symbol), .text(MathConverter.operatorSpace)]
+                return
+            }
+            guard symbol.count == 1, let c = symbol.first else { out.append(.text(symbol)); return }
+            if MathConverter.relations.contains(c) {
+                out.append(.text(" \(symbol) "))
+            } else if MathConverter.binaries.contains(c) {
+                out.append(.text(isUnaryPosition(out) ? symbol : " \(symbol) "))
+            } else if c == "," || c == ";" {
+                out.append(.text(symbol + "\u{2009}"))
+            } else {
+                out.append(.text(symbol))
+            }
+        }
+
+        /// Whether a binary operator here has nothing to act on to its left.
+        private func isUnaryPosition(_ out: [Piece]) -> Bool {
+            switch out.last {
+            case nil: return true
+            case .word?, .script?: return false
+            case let .text(text)?:
+                guard let last = text.last(where: { $0 != " " && $0 != "\u{2009}" }) else { return true }
+                return MathConverter.relations.contains(last) || MathConverter.binaries.contains(last)
+                    || "([{⟨,;".contains(last)
+            }
         }
 
         /// One argument: a `{group}`, a command, or a single character. A missing
@@ -333,7 +408,8 @@ enum MathConverter {
                 if name == "operatorname", i < chars.count, chars[i] == "*" { i += 1 }
                 let argument = try argument()
                 let isPlain = argument.allSatisfy { if case .script = $0 { false } else { true } }
-                return isPlain ? [.word(MathConverter.plain(argument))] : argument
+                let body = isPlain ? [Piece.word(MathConverter.plain(argument))] : argument
+                return name == "operatorname" && scriptDepth == 0 ? body + [.text(MathConverter.operatorSpace)] : body
             case "mathit", "mathbf", "boldsymbol", "bm", "mathcal", "mathscr", "mathfrak":
                 return try argument()
             case "mathbb":
@@ -364,13 +440,17 @@ enum MathConverter {
                 var label = try argument()
                 if !below.isEmpty { label.append(.script(.sub, MathConverter.flatScript(below))) }
                 let (head, tail) = MathConverter.labeledArrows[name] ?? ("─", "→")
-                return [.text(head)] + label + [.text(tail)]
-            case "overset", "stackrel":
-                let over = try argument(), base = try argument()
-                return base + [.script(.sup, MathConverter.flatScript(over))]
-            case "underset":
-                let under = try argument(), base = try argument()
-                return base + [.script(.sub, MathConverter.flatScript(under))]
+                guard scriptDepth == 0 else { return [.text(head)] + label + [.text(tail)] }
+                return [.text(" " + head)] + label + [.text(tail + " ")]
+            case "overset", "stackrel", "underset":
+                let mark = try argument(), base = try argument()
+                let script = Piece.script(name == "underset" ? .sub : .sup, MathConverter.flatScript(mark))
+                // `\overset{!}{=}` is still a relation: space it as a whole.
+                let symbol = MathConverter.plain(base).trimmingCharacters(in: .whitespaces)
+                if scriptDepth == 0, symbol.count == 1, let c = symbol.first, MathConverter.relations.contains(c) {
+                    return [.text(" " + symbol), script, .text(" ")]
+                }
+                return base + [script]
             case "overbrace", "underbrace", "boxed", "cancel", "bcancel", "xcancel", "sout", "mathop", "mathbin",
                  "mathrel", "mathord", "mathopen", "mathclose", "mathpunct", "mathclap", "mathllap", "mathrlap",
                  "smash", "ensuremath", "substack", "emph", "pmb":
@@ -435,7 +515,7 @@ enum MathConverter {
                 let mapped = text.compactMap { map[$0] }
                 return mapped.count == text.count ? String(mapped) : (kind == .sup ? "^" : "_") + text
             }
-        }.joined().trimmingCharacters(in: .whitespaces)
+        }.joined().replacing(operatorSpace, with: "").trimmingCharacters(in: .whitespaces)
     }
 
     /// Wraps a fraction or root argument in parentheses when it is more than one term.
@@ -479,6 +559,19 @@ enum MathConverter {
     fileprivate static let subscripts: [Character: Character] = [
         "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
         "+": "₊", "−": "₋", "-": "₋", "=": "₌", "(": "₍", ")": "₎",
+    ]
+
+    /// TeX's relation symbols, spaced on both sides.
+    fileprivate static let relations = Set("=<>:→←↔⇒⇐⇔⟹⟸⟺⟶⟵↑↓↕⇑⇓↦↗↘⇌↪≤≥≠≈∼≃≅≡∝≪≫∈∉∋⊂⊆⊃⊇⊥∥∣⊨⊢≔")
+
+    /// TeX's binary operators, spaced on both sides unless unary.
+    fileprivate static let binaries = Set("+−∗×·÷±∓⋆∘•⊕⊗∪∩∖∧∨")
+
+    /// Big operators and named functions, followed by a thin space.
+    fileprivate static let operatorNames: Set<String> = [
+        "∑", "∏", "∐", "∫", "∬", "∮", "⋃", "⋂", "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos",
+        "arctan", "sinh", "cosh", "tanh", "log", "ln", "exp", "lim", "max", "min", "sup", "inf", "det", "dim",
+        "deg", "arg", "gcd", "Pr", "argmax", "argmin",
     ]
 
     /// The pieces drawn before and after the label of `\xrightarrow{label}` and friends.
