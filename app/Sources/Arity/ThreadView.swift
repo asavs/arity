@@ -455,10 +455,7 @@ private struct LiveStreamingRow: View {
                     .foregroundStyle(.secondary)
             }
             if !partialText.isEmpty {
-                Text(renderMarkdown(partialText))
-                    .font(.system(size: 15))
-                    .lineSpacing(2)
-                    .textSelection(.enabled)
+                StreamingMarkdownView(text: partialText)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -546,10 +543,7 @@ private struct TranscriptItemRow: View {
                     .help("Fork a new thread from entry #\(entryId)")
                 }
 
-                Text(renderMarkdown(text))
-                    .font(.system(size: 15))
-                    .lineSpacing(2)
-                    .textSelection(.enabled)
+                MarkdownView(text: text)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contextMenu {
@@ -753,13 +747,6 @@ private struct ToolStepCard: View {
         else { return raw }
         return str
     }
-}
-
-private func renderMarkdown(_ text: String) -> AttributedString {
-    (try? AttributedString(
-        markdown: text,
-        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    )) ?? AttributedString(text)
 }
 
 private func copyToPasteboard(_ text: String) {
