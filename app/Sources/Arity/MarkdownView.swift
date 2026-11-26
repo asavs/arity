@@ -18,6 +18,9 @@ indirect enum MarkdownBlock: Sendable {
     case rule
     /// A `$$…$$` / `\[…\]` equation on its own line, shown centered.
     case displayMath(AttributedString)
+    /// A display "equation" that is mostly words (`\text{If } … \implies \text{…}`),
+    /// shown as an indented line of body text.
+    case displayText(AttributedString)
 }
 
 struct MarkdownListItem: Sendable {
@@ -117,6 +120,9 @@ enum MarkdownParser {
             let isDisplay = !node.text.runs.isEmpty
                 && node.text.runs.allSatisfy { $0[MathDisplayAttribute.self] == true }
             if isDisplay {
+                if isMostlyWords(node.text) {
+                    return [.displayText(styleMath(node.text, size: MarkdownStyle.bodySize))]
+                }
                 return [.displayMath(styleMath(node.text, size: MarkdownStyle.displayMathSize))]
             }
             return [.paragraph(styleMath(node.text, size: MarkdownStyle.bodySize))]
@@ -146,6 +152,18 @@ enum MarkdownParser {
             let inner = convert(node.children)
             return node.text.characters.isEmpty ? inner : [.paragraph(node.text)] + inner
         }
+    }
+
+    /// Whether at least 60% of a display equation's visible characters are words
+    /// (`\text{…}`, names, numbers) rather than symbols.
+    private static func isMostlyWords(_ text: AttributedString) -> Bool {
+        var words = 0, total = 0
+        for run in text.runs {
+            let count = text[run.range].characters.filter { !$0.isWhitespace }.count
+            total += count
+            if run[MathWordAttribute.self] == true { words += count }
+        }
+        return total > 0 && Double(words) >= Double(total) * 0.6
     }
 
     private static func listItem(_ node: Node) -> MarkdownListItem {
@@ -634,6 +652,14 @@ private struct MarkdownBlockView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .center)
                 .padding(.vertical, 2)
+
+        case let .displayText(text):
+            Text(text)
+                .font(.system(size: MarkdownStyle.bodySize))
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: MarkdownStyle.proseWidth - 24, alignment: .leading)
+                .padding(.leading, 24)
         }
     }
 
