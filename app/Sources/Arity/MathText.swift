@@ -166,6 +166,14 @@ enum MathConverter {
             return [.text(c == "-" ? "−" : String(c))]
         }
 
+        /// A `[…]` optional argument (as in `\xrightarrow[below]{above}`), or empty.
+        mutating func optionalArgument() throws -> [Piece] {
+            while i < chars.count, chars[i] == " " { i += 1 }
+            guard i < chars.count, chars[i] == "[" else { return [] }
+            i += 1
+            return try sequence(closing: "]")
+        }
+
         /// Raw text of a `{…}` group, braces balanced, for `\text{…}`.
         mutating func rawGroup() throws -> String {
             while i < chars.count, chars[i] == " " { i += 1 }
@@ -224,6 +232,7 @@ enum MathConverter {
                 return [.text(try rawGroup())]
             case "mathrm", "mathit", "mathbf", "mathsf", "mathtt", "boldsymbol", "bm", "operatorname", "mathcal",
                  "mathscr", "mathfrak":
+                if name == "operatorname", i < chars.count, chars[i] == "*" { i += 1 }
                 return try argument()
             case "mathbb":
                 return try argument().map {
@@ -246,6 +255,58 @@ enum MathConverter {
                 return MathConverter.accent(try argument(), mark: "\u{0332}", everyCharacter: true)
             case "not":
                 return MathConverter.accent(try argument(), mark: "\u{0338}", everyCharacter: false)
+            case "xrightarrow", "xleftarrow", "xRightarrow", "xLeftarrow", "xleftrightarrow", "xLeftrightarrow",
+                 "xmapsto", "xhookrightarrow", "xlongequal":
+                // An arrow with a label over it, written linearly as ─label→.
+                let below = try optionalArgument()
+                var label = try argument()
+                if !below.isEmpty { label.append(.script(.sub, MathConverter.flatScript(below))) }
+                let (head, tail) = MathConverter.labeledArrows[name] ?? ("─", "→")
+                return [.text(head)] + label + [.text(tail)]
+            case "overset", "stackrel":
+                let over = try argument(), base = try argument()
+                return base + [.script(.sup, MathConverter.flatScript(over))]
+            case "underset":
+                let under = try argument(), base = try argument()
+                return base + [.script(.sub, MathConverter.flatScript(under))]
+            case "overbrace", "underbrace", "boxed", "cancel", "bcancel", "xcancel", "sout", "mathop", "mathbin",
+                 "mathrel", "mathord", "mathopen", "mathclose", "mathpunct", "mathclap", "mathllap", "mathrlap",
+                 "smash", "ensuremath", "substack", "emph", "pmb":
+                return try argument()
+            case "hbox", "fbox", "textup", "textsc", "textsl":
+                return [.text(try rawGroup())]
+            case "textsuperscript":
+                return [.script(.sup, MathConverter.flatScript(try argument()))]
+            case "textsubscript":
+                return [.script(.sub, MathConverter.flatScript(try argument()))]
+            case "textcolor", "colorbox":
+                _ = try rawGroup()
+                return try argument()
+            case "color", "hspace", "vspace", "phantom", "hphantom", "vphantom", "label":
+                // `\color{red}` switches colour for what follows; the rest only take space.
+                _ = try rawGroup()
+                return []
+            case "tag":
+                return [.text(" (\(try rawGroup()))")]
+            case "binom", "dbinom", "tbinom":
+                let n = try argument(), k = try argument()
+                return [.text("C(")] + n + [.text(", ")] + k + [.text(")")]
+            case "pmod":
+                return [.text(" (mod ")] + (try argument()) + [.text(")")]
+            case "bmod", "mod":
+                return [.text(" mod ")]
+            case "check":
+                return MathConverter.accent(try argument(), mark: "\u{030C}", everyCharacter: false)
+            case "breve":
+                return MathConverter.accent(try argument(), mark: "\u{0306}", everyCharacter: false)
+            case "acute":
+                return MathConverter.accent(try argument(), mark: "\u{0301}", everyCharacter: false)
+            case "grave":
+                return MathConverter.accent(try argument(), mark: "\u{0300}", everyCharacter: false)
+            case "mathring", "ring":
+                return MathConverter.accent(try argument(), mark: "\u{030A}", everyCharacter: false)
+            case "overleftarrow":
+                return MathConverter.accent(try argument(), mark: "\u{20D6}", everyCharacter: false)
             case "left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr",
                  "middle":
                 while i < chars.count, chars[i] == " " { i += 1 }
@@ -318,7 +379,14 @@ enum MathConverter {
         "+": "₊", "−": "₋", "-": "₋", "=": "₌", "(": "₍", ")": "₎",
     ]
 
-    fileprivate static let doubleStruck: [Character: Character] = [
+    /// The pieces drawn before and after the label of `\xrightarrow{label}` and friends.
+    fileprivate static let labeledArrows: [String: (String, String)] = [
+        "xrightarrow": ("─", "→"), "xleftarrow": ("←", "─"), "xRightarrow": ("═", "⇒"),
+        "xLeftarrow": ("⇐", "═"), "xleftrightarrow": ("←", "→"), "xLeftrightarrow": ("⇐", "⇒"),
+        "xmapsto": ("↦", "→"), "xhookrightarrow": ("↪", "→"), "xlongequal": ("═", "═"),
+    ]
+
+    fileprivate static let doubleStruck:[Character: Character] = [
         "C": "ℂ", "H": "ℍ", "N": "ℕ", "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ", "E": "𝔼", "1": "𝟙",
     ]
 
