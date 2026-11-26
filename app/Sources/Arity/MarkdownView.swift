@@ -44,7 +44,7 @@ enum MarkdownParser {
         var text = source
         if streaming { text = dropPartialFenceLine(text) }
         let fenceSource = text
-        text = protectMath(text)
+        text = protectMath(text, streaming: streaming)
 
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: true,
@@ -224,12 +224,16 @@ enum MarkdownParser {
     /// block) becomes its own display paragraph. Code fences and inline code spans
     /// are left alone. A `$` opens only when followed by a non-space and closes only
     /// after a non-space and not before a digit (so "$5 and $10" stays text).
-    static func protectMath(_ text: String) -> String {
+    ///
+    /// With `streaming`, a span still open at the very end of the text (its closing
+    /// delimiter has not arrived yet) is shown as math too, with open groups closed.
+    static func protectMath(_ text: String, streaming: Bool = false) -> String {
         guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return text }
         var out: [String] = []
         var inFence: (marker: Character, length: Int)?
         var display: (opener: String, closer: String, indent: String, body: [String])?
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for (lineIndex, line) in lines.enumerated() {
             let indent = String(line.prefix(while: { $0 == " " || $0 == "\t" || $0 == ">" }))
             let trimmed = line.dropFirst(indent.count).trimmingCharacters(in: .whitespaces)
 
@@ -285,14 +289,14 @@ enum MarkdownParser {
             if handled { continue }
 
             if line.contains("$") || line.contains("\\(") || line.contains("\\[") {
-                out.append(protectMathInLine(Array(line)))
+                out.append(protectMathInLine(Array(line), atTail: streaming && lineIndex == lines.count - 1))
             } else {
                 out.append(String(line))
             }
         }
         if let block = display {
             // Still open (usually mid-stream): show what has arrived so far.
-            out.append(displayMath(block.body.joined(separator: " "), indent: block.indent,
+            out.append(displayMath(closeOpenGroups(block.body.joined(separator: " ")), indent: block.indent,
                                    opener: block.opener, closer: ""))
         }
         return out.joined(separator: "\n")
@@ -312,7 +316,23 @@ enum MarkdownParser {
         MathConverter.markdown(for: latex, display: false) ?? MathConverter.escape(opener + latex + closer)
     }
 
-    private static func protectMathInLine(_ chars: [Character]) -> String {
+    /// Makes a partial span parseable: drops a dangling `\\`, `^` or `_` and closes
+    /// any `{` still open.
+    static func closeOpenGroups(_ latex: String) -> String {
+        var text = latex
+        while let last = text.last, last == "\\" || last == "^" || last == "_" || last == " " {
+            text.removeLast()
+        }
+        var depth = 0
+        var escaped = false
+        for ch in text {
+            if escaped { escaped = false; continue }
+            if ch == "\\" { escaped = true } else if ch == "{" { depth += 1 } else if ch == "}" { depth -= 1 }
+        }
+        return text + String(repeating: "}", count: max(0, depth))
+    }
+
+    private static func protectMathInLine(_ chars: [Character], atTail: Bool = false) -> String {
         var out = ""
         var i = 0
         while i < chars.count {
@@ -327,6 +347,10 @@ enum MarkdownParser {
                         out += inlineMath(String(chars[(i + 2)..<j]), opener: "\\\(next)", closer: "\\\(closer)")
                         i = j + 2
                         continue
+                    }
+                    if atTail, i + 2 < chars.count {
+                        out += inlineMath(closeOpenGroups(String(chars[(i + 2)...])), opener: "\\\(next)", closer: "")
+                        break
                     }
                 }
                 out.append(c); out.append(next); i += 2; continue
@@ -355,6 +379,16 @@ enum MarkdownParser {
                     out += inlineMath(String(chars[start..<end]), opener: marker, closer: marker)
                     i = end + delimiter
                     continue
+                }
+                // Mid-stream: the closing `$` has not arrived. Only spans that look
+                // like LaTeX and do not start with a digit, so prose like "$5 or
+                // $10_000" stays as written.
+                if atTail, start < chars.count, !chars[start].isWhitespace, !chars[start].isNumber {
+                    let rest = String(chars[start...])
+                    if !rest.contains("$"), rest.contains(where: { "\\^_{".contains($0) }) {
+                        out += inlineMath(closeOpenGroups(rest), opener: String(repeating: "$", count: delimiter), closer: "")
+                        break
+                    }
                 }
             }
             out.append(c)

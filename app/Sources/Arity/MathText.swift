@@ -130,8 +130,8 @@ enum MathConverter {
                     out += try sequence(closing: "}")
                 case "^", "_":
                     i += 1
-                    let argument = try self.argument()
-                    out.append(.script(c == "^" ? .sup : .sub, MathConverter.flatScript(argument)))
+                    let script = MathConverter.flatScript(try self.argument())
+                    if !script.isEmpty { out.append(.script(c == "^" ? .sup : .sub, script)) }
                 case "\\":
                     out += try command()
                 case "&":
@@ -150,10 +150,11 @@ enum MathConverter {
             return out
         }
 
-        /// One argument: a `{group}`, a command, or a single character.
+        /// One argument: a `{group}`, a command, or a single character. A missing
+        /// argument at the very end (a span still streaming in) is empty.
         mutating func argument() throws -> [Piece] {
             while i < chars.count, chars[i] == " " { i += 1 }
-            guard i < chars.count else { throw Unsupported() }
+            guard i < chars.count else { return [] }
             let c = chars[i]
             if c == "{" {
                 i += 1
@@ -207,6 +208,8 @@ enum MathConverter {
             switch name {
             case "frac", "dfrac", "tfrac", "cfrac":
                 let numerator = try argument(), denominator = try argument()
+                // Mid-stream the denominator may not have arrived yet: no dangling slash.
+                guard !denominator.isEmpty else { return MathConverter.grouped(numerator) }
                 return MathConverter.grouped(numerator) + [.text("/")] + MathConverter.grouped(denominator)
             case "sqrt":
                 var index: [Piece] = []
