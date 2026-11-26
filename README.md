@@ -110,12 +110,11 @@ arity replay-check
 | `app/` | `Arity.app` | Native macOS SwiftUI client linked against `arity-core` via UniFFI; spawns bundled `Contents/MacOS/arity-worker` and polls SQLite off the main actor. |
 | `.wiki/` | Design Wiki | Lasting architecture docs and SVG diagrams for tiers, instantiation, capabilities, and blind trials. |
 
-### Core Invariants
+### Data Directory
 
-1. **One Durable History (`entries`):** `threads` and `deliveries` are pure projections updated in the same `BEGIN IMMEDIATE` transaction as `entries` and verified byte-for-byte via `arity replay-check`.
-2. **Single Writer (`arity-worker`):** Neither the CLI nor `Arity.app` executes model turns or tools in-process. Frontends only append idempotent intents (`request_id TEXT UNIQUE`); only the worker claims `epoch + 1` and advances `head_entry_id`.
-3. **Truncation & Crash Safety:** Truncated or malformed streams never emit `model.completed` and never fire tools. Mutating tools (`write_file`, `edit_file`, `bash`) commit `tool.call` before running, reap child process groups via a pipe-EOF watchdog on `SIGKILL`, and stamp a shadow-index git `tree_sha` onto `tool.result`. Missing receipts on crash become `status = "unknown"` (never auto-rerun) and restore `last_tree_sha`.
-4. **One Clean Data Directory (`$ARITY_HOME`):** Defaults to `~/Library/Application Support/Arity` on macOS and `~/.local/share/arity` on Linux and WSL. It holds `arity.db`, `workspaces/`, `keys.json` (`0600`), and `codex-auth.json` (`0600`)—no unlocked JSON cache sidecars.
+`$ARITY_HOME` defaults to `~/Library/Application Support/Arity` on macOS and `~/.local/share/arity` on Linux and WSL. It holds `arity.db`, `workspaces/`, `keys.json` (`0600`), and `codex-auth.json` (`0600`).
+
+The rules every change must keep (one durable history, single writer, crash safety, additive schema, isolated test state) are the [hard invariants in `AGENTS.md`](AGENTS.md#hard-invariants-never-violate).
 
 ---
 
@@ -179,6 +178,6 @@ Releases follow `0.MINOR.PATCH` SemVer (git tags omit a `v` prefix: `0.0.1`, `0.
 
 ## Contributing & Agent Guidance
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) — invariants, build/test workflow, QA gates, and release tagging.
-- [AGENTS.md](AGENTS.md) — concise instructions for coding agents working inside this repository.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — setup, building and testing, and links to the commit, branch-landing and release guides.
+- [AGENTS.md](AGENTS.md) — hard invariants, verify commands and what to read before committing or releasing.
 - [.wiki/CONTRIBUTING.md](.wiki/CONTRIBUTING.md) — rules for editing `.wiki/` pages and SVG diagrams.
