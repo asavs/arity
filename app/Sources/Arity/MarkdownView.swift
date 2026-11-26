@@ -848,6 +848,11 @@ private struct MarkdownTableView: View {
         return (widths(separatedBy: .newlines).max() ?? 0, (widths(separatedBy: .whitespacesAndNewlines).max() ?? 0) + 2)
     }
 
+    /// Whether there is more of a scrolling table to either side; that edge fades
+    /// out as a hint to scroll.
+    @State private var moreLeading = false
+    @State private var moreTrailing = true
+
     var body: some View {
         ViewThatFits(in: .horizontal) {
             grid(columnWidths: nil)
@@ -856,7 +861,31 @@ private struct MarkdownTableView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .onScrollGeometryChange(for: [Bool].self) { geometry in
+                let end = geometry.contentSize.width - geometry.containerSize.width
+                return [geometry.contentOffset.x > 1, geometry.contentOffset.x < end - 1]
+            } action: { _, edges in
+                moreLeading = edges[0]
+                moreTrailing = edges[1]
+            }
+            .mask {
+                HStack(spacing: 0) {
+                    edgeFade(visible: moreLeading, toward: .leading)
+                    Rectangle()
+                    edgeFade(visible: moreTrailing, toward: .trailing)
+                }
+            }
         }
+    }
+
+    private func edgeFade(visible: Bool, toward edge: HorizontalEdge) -> some View {
+        LinearGradient(
+            colors: visible ? [.black, .black.opacity(0)] : [.black, .black],
+            startPoint: edge == .leading ? .trailing : .leading,
+            endPoint: edge == .leading ? .leading : .trailing
+        )
+        .frame(width: 36)
+        .animation(.easeOut(duration: 0.15), value: visible)
     }
 
     private func grid(columnWidths: [CGFloat]?) -> some View {
