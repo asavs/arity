@@ -704,21 +704,58 @@ private struct MarkdownCodeBlock: View {
     }
 }
 
+/// Tables that fit the chat column render at their natural width. Wider ones
+/// scroll sideways, each column capped at a readable width with long cells
+/// wrapping inside it, instead of squeezing every column to a few words.
 private struct MarkdownTableView: View {
     let table: MarkdownTable
+    /// Per-column width for the scrolling layout: the widest cell's single-line
+    /// width plus padding, clamped to `minColumn…maxColumn`.
+    private let scrollingWidths: [CGFloat]
+
+    private static let maxColumn: CGFloat = 280
+    private static let minColumn: CGFloat = 60
+
+    init(table: MarkdownTable) {
+        self.table = table
+        let regular = NSFont.systemFont(ofSize: MarkdownStyle.tableSize)
+        let semibold = NSFont.systemFont(ofSize: MarkdownStyle.tableSize, weight: .semibold)
+        func width(_ text: AttributedString, _ font: NSFont) -> CGFloat {
+            let longestLine = String(text.characters).split(separator: "\n").map(String.init).max { $0.count < $1.count } ?? ""
+            return ceil((longestLine as NSString).size(withAttributes: [.font: font]).width) + 24
+        }
+        scrollingWidths = table.header.indices.map { column in
+            var widest = width(table.header[column], semibold)
+            for row in table.rows where row.indices.contains(column) {
+                widest = max(widest, width(row[column], regular))
+            }
+            return min(max(widest, Self.minColumn), Self.maxColumn)
+        }
+    }
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            grid(columnWidths: nil)
+            ScrollView(.horizontal) {
+                grid(columnWidths: scrollingWidths)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        }
+    }
+
+    private func grid(columnWidths: [CGFloat]?) -> some View {
         Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
             GridRow {
                 ForEach(Array(table.header.enumerated()), id: \.offset) { column, text in
-                    cell(text, column: column, header: true)
+                    cell(text, column: column, header: true, width: columnWidths?[safe: column])
                 }
             }
             ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
                 Divider()
                 GridRow {
                     ForEach(Array(row.enumerated()), id: \.offset) { column, text in
-                        cell(text, column: column, header: false)
+                        cell(text, column: column, header: false, width: columnWidths?[safe: column])
                     }
                 }
             }
@@ -727,19 +764,28 @@ private struct MarkdownTableView: View {
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator.opacity(0.8)))
     }
 
-    private func cell(_ text: AttributedString, column: Int, header: Bool) -> some View {
+    @ViewBuilder
+    private func cell(_ text: AttributedString, column: Int, header: Bool, width: CGFloat?) -> some View {
         let alignment: Alignment = switch table.alignments[safe: column] ?? .leading {
         case .leading: .leading
         case .center: .center
         case .trailing: .trailing
         }
-        return Text(text)
+        let content = Text(text)
             .font(.system(size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular))
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-            .background(header ? Color.primary.opacity(0.06) : Color.clear)
+        if let width {
+            content
+                .frame(width: width, alignment: alignment)
+                .frame(maxHeight: .infinity, alignment: alignment)
+                .background(header ? Color.primary.opacity(0.06) : Color.clear)
+        } else {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                .background(header ? Color.primary.opacity(0.06) : Color.clear)
+        }
     }
 }
 

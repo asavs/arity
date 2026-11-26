@@ -154,13 +154,14 @@ Releases follow `0.MINOR.PATCH` SemVer (git tags omit a `v` prefix: `0.0.1`, `0.
 - **`0.0.4` — Native Anthropic Messages & Google Gemini Codecs**
   - Native `Anthropic Messages` (`cache_control` prompt caching + `thinking`/`signature` blocks across tool turns) and native `Google Gemini` (`thoughtSignature` + streaming tool calls) inside `core/src/codec.rs`.
 - **`0.0.5` — SwiftUI Craft & Native Liquid Glass**
-  - macOS 26+ native Liquid Glass controls (`.glassEffect()`, `.buttonStyle(.glass)` on New Thread and floating Jump-to-Latest), `ScrollPosition` follow-until-scrolled-away, per-thread drafts, quiet borderless composer (`Return` = steer, `⌥Return` = after-turn), single-line human tool rows (click to inspect diff/fork), and streaming block Markdown.
+  - macOS 26+ native Liquid Glass controls (`.glassEffect()`, `.buttonStyle(.glass)` on New Thread and floating Jump-to-Latest), `ScrollPosition` follow-until-scrolled-away, per-thread drafts, quiet borderless composer (`Return` = steer, `⌥Return` = after-turn), single-line human tool rows (click to inspect diff/fork), and text selection that crosses block boundaries in a message (render each message as one text view instead of one `Text` per block).
+  - If 0.0.4's long thinking replies make streaming feel slow, re-parse only the unfinished tail of a reply instead of the whole thing.
 - **`0.0.6` — Composable Loadouts & Presets**
   - First-class thread and preset configuration implementing `[Account/Plan ⇄ Harness ⇄ Model] → Effort → System Prompt → Tools → Skills → MCPs` across SQLite, CLI, and `Arity.app`.
 - **`0.0.7` — External CLI Harness Bridges (`claude`, `codex`, `agy`, `pi`)**
   - Subprocess harness adapters on the Arity spine: `arity-worker` runs vendor CLIs inside the thread's detached git worktree with the assembled loadout, relays streaming turns, and stamps `tree_sha` snapshots onto `entries` so fork, diff, and apply work identically.
 - **`0.1.0` — Self-Hosting Milestone ("Arity Builds Arity")**
-  - Head-to-head coding benchmark pass (`arity` vs `pi` on real multi-file repo tasks), dogfood polish, and `0.1.0` cut.
+  - Head-to-head coding benchmark pass (`arity` vs `pi` on real multi-file repo tasks), dogfood polish (including one syntax highlighter shared by transcript code blocks, diffs and tool output), and `0.1.0` cut.
 
 ### Phase 1 (`0.1.x` → `0.2.0`): The Unified Board, Drafts & Live Handoffs
 - Replayable `items` (`task | doc | check`, `draft → open → ready → active → in_gates → done | canceled`), immutable `item_revisions`, and `edges` (`blocks`, `parent`, `assigned_to`, `ran_in_thread`, `requires_gate`).
