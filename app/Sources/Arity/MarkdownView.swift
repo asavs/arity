@@ -266,10 +266,21 @@ enum MarkdownParser {
                 }
             }
             if let script {
-                styled[run.range].swiftUI.baselineOffset = script == .sup ? size * 0.38 : -size * 0.18
+                styled[run.range].swiftUI.baselineOffset = scriptOffset(script, size: size)
             }
         }
         return styled
+    }
+
+    /// How far a script is raised or lowered. From macOS 26 text blocks use a fixed
+    /// line height, so scripts can sit where they read best; before that, a script
+    /// that reaches past the line's own ascent or descent makes its line taller, so
+    /// it is kept within them.
+    private static func scriptOffset(_ script: MathScriptAttribute.Value, size: CGFloat) -> CGFloat {
+        if #available(macOS 26, *) {
+            return script == .sup ? size * 0.38 : -size * 0.18
+        }
+        return script == .sup ? size * 0.27 : -size * 0.06
     }
 
     // MARK: Math spans
@@ -618,7 +629,7 @@ private struct MarkdownBlockView: View {
         case let .paragraph(text):
             Text(text)
                 .font(.system(size: MarkdownStyle.bodySize))
-                .lineSpacing(2)
+                .evenLineHeight(MarkdownStyle.bodyLineHeight)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .leading)
 
@@ -656,7 +667,7 @@ private struct MarkdownBlockView: View {
         case let .displayText(text):
             Text(text)
                 .font(.system(size: MarkdownStyle.bodySize))
-                .lineSpacing(2)
+                .evenLineHeight(MarkdownStyle.bodyLineHeight)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: MarkdownStyle.proseWidth - 24, alignment: .leading)
                 .padding(.leading, 24)
@@ -672,6 +683,10 @@ private struct MarkdownBlockView: View {
 enum MarkdownStyle {
     static let bodySize: CGFloat = 15
     static let tableSize: CGFloat = 14
+    /// Line pitch of body text: SF's natural 19pt at 15pt plus 2pt of spacing.
+    static let bodyLineHeight: CGFloat = 21
+    /// Line pitch of table cells: SF's natural pitch at 14pt.
+    static let tableLineHeight: CGFloat = 17
     static let displayMathSize: CGFloat = 16
     /// Longest line for running text: about 90 characters at 15pt, against about
     /// 110 across the full 760pt chat column. Tables and code blocks still use the
@@ -917,6 +932,7 @@ private struct MarkdownTableView: View {
         }
         let content = Text(text)
             .font(.system(size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular))
+            .evenLineHeight(MarkdownStyle.tableLineHeight, spacing: 0)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -929,6 +945,20 @@ private struct MarkdownTableView: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                 .background(header ? Color.primary.opacity(0.06) : Color.clear)
+        }
+    }
+}
+
+private extension View {
+    /// The same distance between every line, so a line with a raised or lowered
+    /// script is no taller than its neighbours (macOS 26 and later; before that,
+    /// plain line spacing).
+    @ViewBuilder
+    func evenLineHeight(_ points: CGFloat, spacing: CGFloat = 2) -> some View {
+        if #available(macOS 26, *) {
+            lineHeight(.exact(points: points))
+        } else {
+            lineSpacing(spacing)
         }
     }
 }
