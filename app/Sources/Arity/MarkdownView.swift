@@ -787,7 +787,9 @@ private struct MarkdownCodeBlock: View {
 private struct MarkdownTableView: View {
     let table: MarkdownTable
     /// Per-column width for the scrolling layout: the widest cell's single-line
-    /// width plus padding, clamped to `minColumn…maxColumn`.
+    /// width plus padding, clamped to `minColumn…maxColumn`, but never narrower than
+    /// the column's longest word, so identifiers such as `Player_Intentional_Action`
+    /// are not broken.
     private let scrollingWidths: [CGFloat]
 
     private static let maxColumn: CGFloat = 280
@@ -795,19 +797,55 @@ private struct MarkdownTableView: View {
 
     init(table: MarkdownTable) {
         self.table = table
-        let regular = NSFont.systemFont(ofSize: MarkdownStyle.tableSize)
-        let semibold = NSFont.systemFont(ofSize: MarkdownStyle.tableSize, weight: .semibold)
-        func width(_ text: AttributedString, _ font: NSFont) -> CGFloat {
-            let longestLine = String(text.characters).split(separator: "\n").map(String.init).max { $0.count < $1.count } ?? ""
-            return ceil((longestLine as NSString).size(withAttributes: [.font: font]).width) + 24
-        }
         scrollingWidths = table.header.indices.map { column in
-            var widest = width(table.header[column], semibold)
+            var (widest, longestWord) = Self.measure(table.header[column], header: true)
             for row in table.rows where row.indices.contains(column) {
-                widest = max(widest, width(row[column], regular))
+                let cell = Self.measure(row[column], header: false)
+                widest = max(widest, cell.line)
+                longestWord = max(longestWord, cell.word)
             }
-            return min(max(widest, Self.minColumn), Self.maxColumn)
+            return max(min(max(widest, Self.minColumn), Self.maxColumn), longestWord)
         }
+    }
+
+    /// A cell's widest line and widest word, with padding, each run measured in
+    /// the font it is drawn in (bold, italic, code, math).
+    private static func measure(_ text: AttributedString, header: Bool) -> (line: CGFloat, word: CGFloat) {
+        let size = MarkdownStyle.tableSize
+        let base = NSFont.systemFont(ofSize: size, weight: header ? .semibold : .regular)
+        let measured = NSMutableAttributedString()
+        for run in text.runs {
+            let intent = run.inlinePresentationIntent ?? []
+            var font = base
+            if run[MathScriptAttribute.self] != nil {
+                font = NSFont.systemFont(ofSize: size * 0.8)
+            } else if run[MathSpanAttribute.self] == true, run[MathWordAttribute.self] != true {
+                font = NSFont(name: MarkdownStyle.mathFont, size: size * MarkdownStyle.mathScale) ?? base
+            } else if intent.contains(.code) {
+                font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            }
+            if intent.contains(.stronglyEmphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) }
+            if intent.contains(.emphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
+            measured.append(NSAttributedString(string: String(text[run.range].characters), attributes: [.font: font]))
+        }
+        let string = measured.string as NSString
+        func widths(separatedBy separators: CharacterSet) -> [CGFloat] {
+            var out: [CGFloat] = []
+            var start = 0
+            for index in 0...string.length {
+                let atEnd = index == string.length
+                if atEnd || separators.contains(UnicodeScalar(string.character(at: index)) ?? " ") {
+                    if index > start {
+                        let range = NSRange(location: start, length: index - start)
+                        out.append(ceil(measured.attributedSubstring(from: range).size().width) + 24)
+                    }
+                    start = index + 1
+                }
+            }
+            return out
+        }
+        // A point or two of slack per word for glyphs that overhang their advance.
+        return (widths(separatedBy: .newlines).max() ?? 0, (widths(separatedBy: .whitespacesAndNewlines).max() ?? 0) + 2)
     }
 
     var body: some View {
