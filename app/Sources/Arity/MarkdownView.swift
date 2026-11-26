@@ -18,6 +18,9 @@ indirect enum MarkdownBlock: Sendable {
     case rule
     /// A `$$…$$` / `\[…\]` equation on its own line, shown centered.
     case displayMath(AttributedString)
+    /// A display "equation" that is mostly words (`\text{If } … \implies \text{…}`),
+    /// shown as an indented line of body text.
+    case displayText(AttributedString)
 }
 
 struct MarkdownListItem: Sendable {
@@ -117,12 +120,15 @@ enum MarkdownParser {
             let isDisplay = !node.text.runs.isEmpty
                 && node.text.runs.allSatisfy { $0[MathDisplayAttribute.self] == true }
             if isDisplay {
+                if isMostlyWords(node.text) {
+                    return [.displayText(styleMath(node.text, size: MarkdownStyle.bodySize))]
+                }
                 return [.displayMath(styleMath(node.text, size: MarkdownStyle.displayMathSize))]
             }
             return [.paragraph(styleMath(node.text, size: MarkdownStyle.bodySize))]
         case let .header(level):
             let size = MarkdownStyle.headingSize(level)
-            return [.heading(level: level, text: styleMath(node.text, size: size))]
+            return [.heading(level: level, text: styleMath(node.text, size: size, weight: MarkdownStyle.headingWeight(level)))]
         case .orderedList, .unorderedList:
             let ordered: Bool = if case .orderedList = kind { true } else { false }
             let items = node.children.map(listItem)
@@ -146,6 +152,18 @@ enum MarkdownParser {
             let inner = convert(node.children)
             return node.text.characters.isEmpty ? inner : [.paragraph(node.text)] + inner
         }
+    }
+
+    /// Whether at least 60% of a display equation's visible characters are words
+    /// (`\text{…}`, names, numbers) rather than symbols.
+    private static func isMostlyWords(_ text: AttributedString) -> Bool {
+        var words = 0, total = 0
+        for run in text.runs {
+            let count = text[run.range].characters.filter { !$0.isWhitespace }.count
+            total += count
+            if run[MathWordAttribute.self] == true { words += count }
+        }
+        return total > 0 && Double(words) >= Double(total) * 0.6
     }
 
     private static func listItem(_ node: Node) -> MarkdownListItem {
@@ -176,11 +194,11 @@ enum MarkdownParser {
             default: .leading
             }
         }
-        func cells(_ row: Node) -> [AttributedString] {
+        func cells(_ row: Node, header: Bool) -> [AttributedString] {
             var out = Array(repeating: AttributedString(), count: columns.count)
             for cell in row.children {
                 if case let .tableCell(index) = cell.kind, out.indices.contains(index) {
-                    out[index] = styleMath(cell.text, size: MarkdownStyle.tableSize)
+                    out[index] = styleMath(cell.text, size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular)
                 }
             }
             return out
@@ -189,8 +207,8 @@ enum MarkdownParser {
         var rows: [[AttributedString]] = []
         for child in node.children {
             switch child.kind {
-            case .tableHeaderRow: header = cells(child)
-            case .tableRow: rows.append(cells(child))
+            case .tableHeaderRow: header = cells(child, header: true)
+            case .tableRow: rows.append(cells(child, header: false))
             default: break
             }
         }
@@ -199,20 +217,70 @@ enum MarkdownParser {
 
     /// Draws math runs (`math` / `mathDisplay`) in STIX Two Math, scaled to match
     /// SF's x-height at the given point size, and `script` runs smaller and raised
-    /// or lowered.
-    private static func styleMath(_ text: AttributedString, size: CGFloat) -> AttributedString {
+    /// or lowered. Word-like runs (`mathWord`) keep the surrounding font. Math takes
+    /// on the emphasis around it: `weight` is the block's own weight (headings, table
+    /// headers), and bold or italic Markdown applies on top.
+    private static func styleMath(_ text: AttributedString, size: CGFloat, weight: Font.Weight = .regular)
+        -> AttributedString {
         var styled = text
         for run in text.runs {
             let script = run[MathScriptAttribute.self]
             let isMath = run[MathSpanAttribute.self] == true || run[MathDisplayAttribute.self] == true
             guard isMath || script != nil else { continue }
-            let mathSize = size * MarkdownStyle.mathScale * (script == nil ? 1 : 0.72)
-            styled[run.range].swiftUI.font = .custom(MarkdownStyle.mathFont, fixedSize: mathSize.rounded())
+            let intent = run.inlinePresentationIntent ?? []
+            let runWeight: Font.Weight = intent.contains(.stronglyEmphasized) ? .bold : weight
+            let italic = intent.contains(.emphasized)
+
+            if run[MathWordAttribute.self] == true {
+                if script != nil {
+                    var font = Font.system(size: (size * 0.75).rounded(), weight: runWeight)
+                    if italic { font = font.italic() }
+                    styled[run.range].swiftUI.font = font
+                }
+            } else {
+                let mathSize = (size * MarkdownStyle.mathScale * (script == nil ? 1 : 0.72)).rounded()
+                let mathFont = Font.custom(MarkdownStyle.mathFont, fixedSize: mathSize)
+                if runWeight == .regular, !italic {
+                    styled[run.range].swiftUI.font = mathFont
+                } else {
+                    // STIX Two Math has a single weight. Letters and digits switch to
+                    // STIX Two Text, which has bold and italic faces; operators and
+                    // arrows (which it lacks) stay in the math font.
+                    var textFont = Font.custom(MarkdownStyle.mathTextFont, fixedSize: mathSize).weight(runWeight)
+                    if italic { textFont = textFont.italic() }
+                    var start = run.range.lowerBound
+                    var startIsLetter: Bool?
+                    var index = start
+                    while index < run.range.upperBound {
+                        let isLetter = text.characters[index].unicodeScalars.first.map {
+                            $0.properties.isAlphabetic || $0.properties.numericType != nil
+                        } ?? false
+                        if let startIsLetter, startIsLetter != isLetter {
+                            styled[start..<index].swiftUI.font = startIsLetter ? textFont : mathFont
+                            start = index
+                        }
+                        startIsLetter = isLetter
+                        index = text.characters.index(after: index)
+                    }
+                    styled[start..<run.range.upperBound].swiftUI.font = startIsLetter == true ? textFont : mathFont
+                }
+            }
             if let script {
-                styled[run.range].swiftUI.baselineOffset = script == .sup ? size * 0.38 : -size * 0.18
+                styled[run.range].swiftUI.baselineOffset = scriptOffset(script, size: size)
             }
         }
         return styled
+    }
+
+    /// How far a script is raised or lowered. From macOS 26 text blocks use a fixed
+    /// line height, so scripts can sit where they read best; before that, a script
+    /// that reaches past the line's own ascent or descent makes its line taller, so
+    /// it is kept within them.
+    private static func scriptOffset(_ script: MathScriptAttribute.Value, size: CGFloat) -> CGFloat {
+        if #available(macOS 26, *) {
+            return script == .sup ? size * 0.38 : -size * 0.18
+        }
+        return script == .sup ? size * 0.27 : -size * 0.06
     }
 
     // MARK: Math spans
@@ -555,13 +623,15 @@ private struct MarkdownBlockView: View {
                 .font(headingFont(level))
                 .foregroundStyle(level >= 5 ? .secondary : .primary)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .leading)
                 .padding(.top, level <= 2 ? 6 : 2)
 
         case let .paragraph(text):
             Text(text)
                 .font(.system(size: MarkdownStyle.bodySize))
-                .lineSpacing(2)
+                .evenLineHeight(MarkdownStyle.bodyLineHeight)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .leading)
 
         case let .list(ordered, items):
             MarkdownListView(ordered: ordered, items: items, depth: listDepth)
@@ -591,13 +661,21 @@ private struct MarkdownBlockView: View {
                 .font(.system(size: MarkdownStyle.displayMathSize))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .center)
                 .padding(.vertical, 2)
+
+        case let .displayText(text):
+            Text(text)
+                .font(.system(size: MarkdownStyle.bodySize))
+                .evenLineHeight(MarkdownStyle.bodyLineHeight)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: MarkdownStyle.proseWidth - 24, alignment: .leading)
+                .padding(.leading, 24)
         }
     }
 
     private func headingFont(_ level: Int) -> Font {
-        .system(size: MarkdownStyle.headingSize(level), weight: level <= 1 ? .bold : .semibold)
+        .system(size: MarkdownStyle.headingSize(level), weight: MarkdownStyle.headingWeight(level))
     }
 }
 
@@ -605,11 +683,25 @@ private struct MarkdownBlockView: View {
 enum MarkdownStyle {
     static let bodySize: CGFloat = 15
     static let tableSize: CGFloat = 14
+    /// Line pitch of body text: SF's natural 19pt at 15pt plus 2pt of spacing.
+    static let bodyLineHeight: CGFloat = 21
+    /// Line pitch of table cells: SF's natural pitch at 14pt.
+    static let tableLineHeight: CGFloat = 17
     static let displayMathSize: CGFloat = 16
+    /// Longest line for running text: about 90 characters at 15pt, against about
+    /// 110 across the full 760pt chat column. Tables and code blocks still use the
+    /// full column.
+    static let proseWidth: CGFloat = 620
     /// STIX Two Math ships with macOS and covers every symbol and accent we emit.
     static let mathFont = "STIXTwoMath-Regular"
+    /// The text companion of STIX Two Math, for bold and italic math letters.
+    static let mathTextFont = "STIXTwoText"
     /// STIX's x-height is about 10% smaller than SF Pro's.
     static let mathScale: CGFloat = 1.1
+
+    static func headingWeight(_ level: Int) -> Font.Weight {
+        level <= 1 ? .bold : .semibold
+    }
 
     static func headingSize(_ level: Int) -> CGFloat {
         switch level {
@@ -710,7 +802,9 @@ private struct MarkdownCodeBlock: View {
 private struct MarkdownTableView: View {
     let table: MarkdownTable
     /// Per-column width for the scrolling layout: the widest cell's single-line
-    /// width plus padding, clamped to `minColumn…maxColumn`.
+    /// width plus padding, clamped to `minColumn…maxColumn`, but never narrower than
+    /// the column's longest word, so identifiers such as `Player_Intentional_Action`
+    /// are not broken.
     private let scrollingWidths: [CGFloat]
 
     private static let maxColumn: CGFloat = 280
@@ -718,20 +812,61 @@ private struct MarkdownTableView: View {
 
     init(table: MarkdownTable) {
         self.table = table
-        let regular = NSFont.systemFont(ofSize: MarkdownStyle.tableSize)
-        let semibold = NSFont.systemFont(ofSize: MarkdownStyle.tableSize, weight: .semibold)
-        func width(_ text: AttributedString, _ font: NSFont) -> CGFloat {
-            let longestLine = String(text.characters).split(separator: "\n").map(String.init).max { $0.count < $1.count } ?? ""
-            return ceil((longestLine as NSString).size(withAttributes: [.font: font]).width) + 24
-        }
         scrollingWidths = table.header.indices.map { column in
-            var widest = width(table.header[column], semibold)
+            var (widest, longestWord) = Self.measure(table.header[column], header: true)
             for row in table.rows where row.indices.contains(column) {
-                widest = max(widest, width(row[column], regular))
+                let cell = Self.measure(row[column], header: false)
+                widest = max(widest, cell.line)
+                longestWord = max(longestWord, cell.word)
             }
-            return min(max(widest, Self.minColumn), Self.maxColumn)
+            return max(min(max(widest, Self.minColumn), Self.maxColumn), longestWord)
         }
     }
+
+    /// A cell's widest line and widest word, with padding, each run measured in
+    /// the font it is drawn in (bold, italic, code, math).
+    private static func measure(_ text: AttributedString, header: Bool) -> (line: CGFloat, word: CGFloat) {
+        let size = MarkdownStyle.tableSize
+        let base = NSFont.systemFont(ofSize: size, weight: header ? .semibold : .regular)
+        let measured = NSMutableAttributedString()
+        for run in text.runs {
+            let intent = run.inlinePresentationIntent ?? []
+            var font = base
+            if run[MathScriptAttribute.self] != nil {
+                font = NSFont.systemFont(ofSize: size * 0.8)
+            } else if run[MathSpanAttribute.self] == true, run[MathWordAttribute.self] != true {
+                font = NSFont(name: MarkdownStyle.mathFont, size: size * MarkdownStyle.mathScale) ?? base
+            } else if intent.contains(.code) {
+                font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            }
+            if intent.contains(.stronglyEmphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) }
+            if intent.contains(.emphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
+            measured.append(NSAttributedString(string: String(text[run.range].characters), attributes: [.font: font]))
+        }
+        let string = measured.string as NSString
+        func widths(separatedBy separators: CharacterSet) -> [CGFloat] {
+            var out: [CGFloat] = []
+            var start = 0
+            for index in 0...string.length {
+                let atEnd = index == string.length
+                if atEnd || separators.contains(UnicodeScalar(string.character(at: index)) ?? " ") {
+                    if index > start {
+                        let range = NSRange(location: start, length: index - start)
+                        out.append(ceil(measured.attributedSubstring(from: range).size().width) + 24)
+                    }
+                    start = index + 1
+                }
+            }
+            return out
+        }
+        // A point or two of slack per word for glyphs that overhang their advance.
+        return (widths(separatedBy: .newlines).max() ?? 0, (widths(separatedBy: .whitespacesAndNewlines).max() ?? 0) + 2)
+    }
+
+    /// Whether there is more of a scrolling table to either side; that edge fades
+    /// out as a hint to scroll.
+    @State private var moreLeading = false
+    @State private var moreTrailing = true
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -741,7 +876,31 @@ private struct MarkdownTableView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .onScrollGeometryChange(for: [Bool].self) { geometry in
+                let end = geometry.contentSize.width - geometry.containerSize.width
+                return [geometry.contentOffset.x > 1, geometry.contentOffset.x < end - 1]
+            } action: { _, edges in
+                moreLeading = edges[0]
+                moreTrailing = edges[1]
+            }
+            .mask {
+                HStack(spacing: 0) {
+                    edgeFade(visible: moreLeading, toward: .leading)
+                    Rectangle()
+                    edgeFade(visible: moreTrailing, toward: .trailing)
+                }
+            }
         }
+    }
+
+    private func edgeFade(visible: Bool, toward edge: HorizontalEdge) -> some View {
+        LinearGradient(
+            colors: visible ? [.black, .black.opacity(0)] : [.black, .black],
+            startPoint: edge == .leading ? .trailing : .leading,
+            endPoint: edge == .leading ? .leading : .trailing
+        )
+        .frame(width: 36)
+        .animation(.easeOut(duration: 0.15), value: visible)
     }
 
     private func grid(columnWidths: [CGFloat]?) -> some View {
@@ -773,6 +932,7 @@ private struct MarkdownTableView: View {
         }
         let content = Text(text)
             .font(.system(size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular))
+            .evenLineHeight(MarkdownStyle.tableLineHeight, spacing: 0)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -785,6 +945,20 @@ private struct MarkdownTableView: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                 .background(header ? Color.primary.opacity(0.06) : Color.clear)
+        }
+    }
+}
+
+private extension View {
+    /// The same distance between every line, so a line with a raised or lowered
+    /// script is no taller than its neighbours (macOS 26 and later; before that,
+    /// plain line spacing).
+    @ViewBuilder
+    func evenLineHeight(_ points: CGFloat, spacing: CGFloat = 2) -> some View {
+        if #available(macOS 26, *) {
+            lineHeight(.exact(points: points))
+        } else {
+            lineSpacing(spacing)
         }
     }
 }
