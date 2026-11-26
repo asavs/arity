@@ -122,7 +122,7 @@ enum MarkdownParser {
             return [.paragraph(styleMath(node.text, size: MarkdownStyle.bodySize))]
         case let .header(level):
             let size = MarkdownStyle.headingSize(level)
-            return [.heading(level: level, text: styleMath(node.text, size: size))]
+            return [.heading(level: level, text: styleMath(node.text, size: size, weight: MarkdownStyle.headingWeight(level)))]
         case .orderedList, .unorderedList:
             let ordered: Bool = if case .orderedList = kind { true } else { false }
             let items = node.children.map(listItem)
@@ -176,11 +176,11 @@ enum MarkdownParser {
             default: .leading
             }
         }
-        func cells(_ row: Node) -> [AttributedString] {
+        func cells(_ row: Node, header: Bool) -> [AttributedString] {
             var out = Array(repeating: AttributedString(), count: columns.count)
             for cell in row.children {
                 if case let .tableCell(index) = cell.kind, out.indices.contains(index) {
-                    out[index] = styleMath(cell.text, size: MarkdownStyle.tableSize)
+                    out[index] = styleMath(cell.text, size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular)
                 }
             }
             return out
@@ -189,8 +189,8 @@ enum MarkdownParser {
         var rows: [[AttributedString]] = []
         for child in node.children {
             switch child.kind {
-            case .tableHeaderRow: header = cells(child)
-            case .tableRow: rows.append(cells(child))
+            case .tableHeaderRow: header = cells(child, header: true)
+            case .tableRow: rows.append(cells(child, header: false))
             default: break
             }
         }
@@ -199,20 +199,53 @@ enum MarkdownParser {
 
     /// Draws math runs (`math` / `mathDisplay`) in STIX Two Math, scaled to match
     /// SF's x-height at the given point size, and `script` runs smaller and raised
-    /// or lowered. Word-like runs (`mathWord`) keep the surrounding font.
-    private static func styleMath(_ text: AttributedString, size: CGFloat) -> AttributedString {
+    /// or lowered. Word-like runs (`mathWord`) keep the surrounding font. Math takes
+    /// on the emphasis around it: `weight` is the block's own weight (headings, table
+    /// headers), and bold or italic Markdown applies on top.
+    private static func styleMath(_ text: AttributedString, size: CGFloat, weight: Font.Weight = .regular)
+        -> AttributedString {
         var styled = text
         for run in text.runs {
             let script = run[MathScriptAttribute.self]
             let isMath = run[MathSpanAttribute.self] == true || run[MathDisplayAttribute.self] == true
             guard isMath || script != nil else { continue }
+            let intent = run.inlinePresentationIntent ?? []
+            let runWeight: Font.Weight = intent.contains(.stronglyEmphasized) ? .bold : weight
+            let italic = intent.contains(.emphasized)
+
             if run[MathWordAttribute.self] == true {
                 if script != nil {
-                    styled[run.range].swiftUI.font = .system(size: (size * 0.75).rounded())
+                    var font = Font.system(size: (size * 0.75).rounded(), weight: runWeight)
+                    if italic { font = font.italic() }
+                    styled[run.range].swiftUI.font = font
                 }
             } else {
-                let mathSize = size * MarkdownStyle.mathScale * (script == nil ? 1 : 0.72)
-                styled[run.range].swiftUI.font = .custom(MarkdownStyle.mathFont, fixedSize: mathSize.rounded())
+                let mathSize = (size * MarkdownStyle.mathScale * (script == nil ? 1 : 0.72)).rounded()
+                let mathFont = Font.custom(MarkdownStyle.mathFont, fixedSize: mathSize)
+                if runWeight == .regular, !italic {
+                    styled[run.range].swiftUI.font = mathFont
+                } else {
+                    // STIX Two Math has a single weight. Letters and digits switch to
+                    // STIX Two Text, which has bold and italic faces; operators and
+                    // arrows (which it lacks) stay in the math font.
+                    var textFont = Font.custom(MarkdownStyle.mathTextFont, fixedSize: mathSize).weight(runWeight)
+                    if italic { textFont = textFont.italic() }
+                    var start = run.range.lowerBound
+                    var startIsLetter: Bool?
+                    var index = start
+                    while index < run.range.upperBound {
+                        let isLetter = text.characters[index].unicodeScalars.first.map {
+                            $0.properties.isAlphabetic || $0.properties.numericType != nil
+                        } ?? false
+                        if let startIsLetter, startIsLetter != isLetter {
+                            styled[start..<index].swiftUI.font = startIsLetter ? textFont : mathFont
+                            start = index
+                        }
+                        startIsLetter = isLetter
+                        index = text.characters.index(after: index)
+                    }
+                    styled[start..<run.range.upperBound].swiftUI.font = startIsLetter == true ? textFont : mathFont
+                }
             }
             if let script {
                 styled[run.range].swiftUI.baselineOffset = script == .sup ? size * 0.38 : -size * 0.18
@@ -605,7 +638,7 @@ private struct MarkdownBlockView: View {
     }
 
     private func headingFont(_ level: Int) -> Font {
-        .system(size: MarkdownStyle.headingSize(level), weight: level <= 1 ? .bold : .semibold)
+        .system(size: MarkdownStyle.headingSize(level), weight: MarkdownStyle.headingWeight(level))
     }
 }
 
@@ -620,8 +653,14 @@ enum MarkdownStyle {
     static let proseWidth: CGFloat = 620
     /// STIX Two Math ships with macOS and covers every symbol and accent we emit.
     static let mathFont = "STIXTwoMath-Regular"
+    /// The text companion of STIX Two Math, for bold and italic math letters.
+    static let mathTextFont = "STIXTwoText"
     /// STIX's x-height is about 10% smaller than SF Pro's.
     static let mathScale: CGFloat = 1.1
+
+    static func headingWeight(_ level: Int) -> Font.Weight {
+        level <= 1 ? .bold : .semibold
+    }
 
     static func headingSize(_ level: Int) -> CGFloat {
         switch level {
