@@ -16,6 +16,8 @@ indirect enum MarkdownBlock: Sendable {
     case code(language: String?, code: String)
     case table(MarkdownTable)
     case rule
+    /// A `$$…$$` / `\[…\]` equation on its own line, shown centered.
+    case displayMath(AttributedString)
 }
 
 struct MarkdownListItem: Sendable {
@@ -49,7 +51,7 @@ enum MarkdownParser {
             interpretedSyntax: .full,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        guard let attributed = try? AttributedString(markdown: text, options: options) else {
+        guard let attributed = try? AttributedString(markdown: text, including: \.arity, options: options) else {
             return [.paragraph(AttributedString(source))]
         }
 
@@ -112,9 +114,15 @@ enum MarkdownParser {
         guard let kind = node.kind else { return convert(node.children) }
         switch kind {
         case .paragraph:
-            return [.paragraph(node.text)]
+            let isDisplay = !node.text.runs.isEmpty
+                && node.text.runs.allSatisfy { $0[MathDisplayAttribute.self] == true }
+            if isDisplay {
+                return [.displayMath(styleScripts(node.text, size: MarkdownStyle.displayMathSize))]
+            }
+            return [.paragraph(styleScripts(node.text, size: MarkdownStyle.bodySize))]
         case let .header(level):
-            return [.heading(level: level, text: node.text)]
+            let size = MarkdownStyle.headingSize(level)
+            return [.heading(level: level, text: styleScripts(node.text, size: size, weight: level <= 1 ? .bold : .semibold))]
         case .orderedList, .unorderedList:
             let ordered: Bool = if case .orderedList = kind { true } else { false }
             let items = node.children.map(listItem)
@@ -168,11 +176,11 @@ enum MarkdownParser {
             default: .leading
             }
         }
-        func cells(_ row: Node) -> [AttributedString] {
+        func cells(_ row: Node, header: Bool) -> [AttributedString] {
             var out = Array(repeating: AttributedString(), count: columns.count)
             for cell in row.children {
                 if case let .tableCell(index) = cell.kind, out.indices.contains(index) {
-                    out[index] = cell.text
+                    out[index] = styleScripts(cell.text, size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular)
                 }
             }
             return out
@@ -181,30 +189,57 @@ enum MarkdownParser {
         var rows: [[AttributedString]] = []
         for child in node.children {
             switch child.kind {
-            case .tableHeaderRow: header = cells(child)
-            case .tableRow: rows.append(cells(child))
+            case .tableHeaderRow: header = cells(child, header: true)
+            case .tableRow: rows.append(cells(child, header: false))
             default: break
             }
         }
         return MarkdownTable(alignments: alignments, header: header, rows: rows)
     }
 
+    /// Turns runs tagged `script` (from `^[…](script: 'sup')`) into smaller text
+    /// raised or lowered against a line of the given point size.
+    private static func styleScripts(_ text: AttributedString, size: CGFloat, weight: Font.Weight = .regular) -> AttributedString {
+        var styled = text
+        for run in text.runs {
+            guard let kind = run[MathScriptAttribute.self] else { continue }
+            styled[run.range].swiftUI.font = .system(size: (size * 0.72).rounded(), weight: weight)
+            styled[run.range].swiftUI.baselineOffset = kind == .sup ? size * 0.38 : -size * 0.18
+        }
+        return styled
+    }
+
     // MARK: Math spans
 
-    /// Math is not rendered, but `$…$` and `$$…$$` spans keep their source verbatim:
-    /// every ASCII punctuation mark inside them is backslash-escaped, so `\vec{S}_t`
-    /// does not turn `_` into emphasis or lose a backslash. Code fences and inline
-    /// code spans are left alone. A `$` opens only when followed by a non-space and
-    /// closes only after a non-space and not before a digit (so "$5 and $10" stays).
+    /// Rewrites math spans (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) through `MathConverter`
+    /// into Unicode plus extended attributes. A span the converter cannot handle keeps
+    /// its source verbatim, with every ASCII punctuation mark escaped so `_` never
+    /// becomes emphasis. An equation alone on its line (or a multi-line `$$` / `\[`
+    /// block) becomes its own display paragraph. Code fences and inline code spans
+    /// are left alone. A `$` opens only when followed by a non-space and closes only
+    /// after a non-space and not before a digit (so "$5 and $10" stays text).
     static func protectMath(_ text: String) -> String {
-        guard text.contains("$") else { return text }
-        var out = ""
-        out.reserveCapacity(text.utf8.count + 16)
+        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return text }
+        var out: [String] = []
         var inFence: (marker: Character, length: Int)?
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        for (index, line) in lines.enumerated() {
-            if index > 0 { out.append("\n") }
-            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" || $0 == ">" })
+        var display: (opener: String, closer: String, indent: String, body: [String])?
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let indent = String(line.prefix(while: { $0 == " " || $0 == "\t" || $0 == ">" }))
+            let trimmed = line.dropFirst(indent.count).trimmingCharacters(in: .whitespaces)
+
+            if var block = display {
+                if let close = trimmed.range(of: block.closer) {
+                    block.body.append(String(trimmed[..<close.lowerBound]))
+                    out.append(displayMath(block.body.joined(separator: " "), indent: block.indent,
+                                           opener: block.opener, closer: block.closer))
+                    display = nil
+                } else {
+                    block.body.append(trimmed)
+                    display = block
+                }
+                continue
+            }
+
             if let first = trimmed.first, first == "`" || first == "~" {
                 let run = trimmed.prefix(while: { $0 == first }).count
                 if run >= 3 {
@@ -216,17 +251,59 @@ enum MarkdownParser {
                     } else {
                         inFence = (first, run)
                     }
-                    out.append(contentsOf: line)
+                    out.append(String(line))
                     continue
                 }
             }
-            if inFence != nil || !line.contains("$") {
-                out.append(contentsOf: line)
-            } else {
+            if inFence != nil {
+                out.append(String(line))
+                continue
+            }
+
+            // An equation alone on its line, or the opening line of a multi-line one.
+            var handled = false
+            for (opener, closer) in [("$$", "$$"), ("\\[", "\\]")] where trimmed.hasPrefix(opener) {
+                let rest = trimmed.dropFirst(opener.count)
+                if let close = rest.range(of: closer) {
+                    let body = rest[..<close.lowerBound]
+                    if !body.isEmpty, rest[close.upperBound...].allSatisfy({ $0 == " " }) {
+                        out.append(displayMath(String(body), indent: indent, opener: opener, closer: closer))
+                        handled = true
+                    }
+                } else {
+                    display = (opener, closer, indent, [String(rest)])
+                    handled = true
+                }
+                break
+            }
+            if handled { continue }
+
+            if line.contains("$") || line.contains("\\(") || line.contains("\\[") {
                 out.append(protectMathInLine(Array(line)))
+            } else {
+                out.append(String(line))
             }
         }
-        return out
+        if let block = display {
+            // Still open (usually mid-stream): show what has arrived so far.
+            out.append(displayMath(block.body.joined(separator: " "), indent: block.indent,
+                                   opener: block.opener, closer: ""))
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// A display equation as its own paragraph (blank lines around it, keeping the
+    /// list or quote indentation), or its escaped source if it cannot be converted.
+    private static func displayMath(_ latex: String, indent: String, opener: String, closer: String) -> String {
+        if let markdown = MathConverter.markdown(for: latex, display: true) {
+            return "\(indent)\n\(indent)\(markdown)\n\(indent)"
+        }
+        return indent + MathConverter.escape(opener + latex + closer)
+    }
+
+    /// Inline math as converted Markdown, or its escaped source as a fallback.
+    private static func inlineMath(_ latex: String, opener: String, closer: String) -> String {
+        MathConverter.markdown(for: latex, display: false) ?? MathConverter.escape(opener + latex + closer)
     }
 
     private static func protectMathInLine(_ chars: [Character]) -> String {
@@ -235,7 +312,18 @@ enum MarkdownParser {
         while i < chars.count {
             let c = chars[i]
             if c == "\\", i + 1 < chars.count {
-                out.append(c); out.append(chars[i + 1]); i += 2; continue
+                let next = chars[i + 1]
+                if next == "(" || next == "[" {
+                    let closer: Character = next == "(" ? ")" : "]"
+                    var j = i + 2
+                    while j + 1 < chars.count, !(chars[j] == "\\" && chars[j + 1] == closer) { j += 1 }
+                    if j + 1 < chars.count, j > i + 2 {
+                        out += inlineMath(String(chars[(i + 2)..<j]), opener: "\\\(next)", closer: "\\\(closer)")
+                        i = j + 2
+                        continue
+                    }
+                }
+                out.append(c); out.append(next); i += 2; continue
             }
             if c == "`" {
                 // Copy an inline code span untouched.
@@ -257,12 +345,8 @@ enum MarkdownParser {
                 let start = i + delimiter
                 if start < chars.count, !chars[start].isWhitespace,
                    let end = mathClose(chars, from: start, delimiter: delimiter) {
-                    out.append(contentsOf: chars[i..<start])
-                    for ch in chars[start..<end] {
-                        if ch.isASCII, ch.isPunctuation || ch.isSymbol { out.append("\\") }
-                        out.append(ch)
-                    }
-                    out.append(contentsOf: chars[end..<(end + delimiter)])
+                    let marker = String(repeating: "$", count: delimiter)
+                    out += inlineMath(String(chars[start..<end]), opener: marker, closer: marker)
                     i = end + delimiter
                     continue
                 }
@@ -435,7 +519,7 @@ private struct MarkdownBlockView: View {
 
         case let .paragraph(text):
             Text(text)
-                .font(.system(size: 15))
+                .font(.system(size: MarkdownStyle.bodySize))
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -461,15 +545,34 @@ private struct MarkdownBlockView: View {
         case .rule:
             Divider()
                 .padding(.vertical, 4)
+
+        case let .displayMath(text):
+            Text(text)
+                .font(.system(size: MarkdownStyle.displayMathSize))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 2)
         }
     }
 
     private func headingFont(_ level: Int) -> Font {
+        .system(size: MarkdownStyle.headingSize(level), weight: level <= 1 ? .bold : .semibold)
+    }
+}
+
+/// Point sizes shared by the parser (for script offsets) and the views.
+enum MarkdownStyle {
+    static let bodySize: CGFloat = 15
+    static let tableSize: CGFloat = 14
+    static let displayMathSize: CGFloat = 16
+
+    static func headingSize(_ level: Int) -> CGFloat {
         switch level {
-        case 1: .system(size: 22, weight: .bold)
-        case 2: .system(size: 19, weight: .semibold)
-        case 3: .system(size: 17, weight: .semibold)
-        default: .system(size: 15, weight: .semibold)
+        case 1: 22
+        case 2: 19
+        case 3: 17
+        default: 15
         }
     }
 }
@@ -587,7 +690,7 @@ private struct MarkdownTableView: View {
         case .trailing: .trailing
         }
         return Text(text)
-            .font(.system(size: 14, weight: header ? .semibold : .regular))
+            .font(.system(size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular))
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
