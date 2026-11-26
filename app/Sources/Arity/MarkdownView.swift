@@ -117,12 +117,12 @@ enum MarkdownParser {
             let isDisplay = !node.text.runs.isEmpty
                 && node.text.runs.allSatisfy { $0[MathDisplayAttribute.self] == true }
             if isDisplay {
-                return [.displayMath(styleScripts(node.text, size: MarkdownStyle.displayMathSize))]
+                return [.displayMath(styleMath(node.text, size: MarkdownStyle.displayMathSize))]
             }
-            return [.paragraph(styleScripts(node.text, size: MarkdownStyle.bodySize))]
+            return [.paragraph(styleMath(node.text, size: MarkdownStyle.bodySize))]
         case let .header(level):
             let size = MarkdownStyle.headingSize(level)
-            return [.heading(level: level, text: styleScripts(node.text, size: size, weight: level <= 1 ? .bold : .semibold))]
+            return [.heading(level: level, text: styleMath(node.text, size: size))]
         case .orderedList, .unorderedList:
             let ordered: Bool = if case .orderedList = kind { true } else { false }
             let items = node.children.map(listItem)
@@ -176,11 +176,11 @@ enum MarkdownParser {
             default: .leading
             }
         }
-        func cells(_ row: Node, header: Bool) -> [AttributedString] {
+        func cells(_ row: Node) -> [AttributedString] {
             var out = Array(repeating: AttributedString(), count: columns.count)
             for cell in row.children {
                 if case let .tableCell(index) = cell.kind, out.indices.contains(index) {
-                    out[index] = styleScripts(cell.text, size: MarkdownStyle.tableSize, weight: header ? .semibold : .regular)
+                    out[index] = styleMath(cell.text, size: MarkdownStyle.tableSize)
                 }
             }
             return out
@@ -189,22 +189,28 @@ enum MarkdownParser {
         var rows: [[AttributedString]] = []
         for child in node.children {
             switch child.kind {
-            case .tableHeaderRow: header = cells(child, header: true)
-            case .tableRow: rows.append(cells(child, header: false))
+            case .tableHeaderRow: header = cells(child)
+            case .tableRow: rows.append(cells(child))
             default: break
             }
         }
         return MarkdownTable(alignments: alignments, header: header, rows: rows)
     }
 
-    /// Turns runs tagged `script` (from `^[…](script: 'sup')`) into smaller text
-    /// raised or lowered against a line of the given point size.
-    private static func styleScripts(_ text: AttributedString, size: CGFloat, weight: Font.Weight = .regular) -> AttributedString {
+    /// Draws math runs (`math` / `mathDisplay`) in STIX Two Math, scaled to match
+    /// SF's x-height at the given point size, and `script` runs smaller and raised
+    /// or lowered.
+    private static func styleMath(_ text: AttributedString, size: CGFloat) -> AttributedString {
         var styled = text
         for run in text.runs {
-            guard let kind = run[MathScriptAttribute.self] else { continue }
-            styled[run.range].swiftUI.font = .system(size: (size * 0.72).rounded(), weight: weight)
-            styled[run.range].swiftUI.baselineOffset = kind == .sup ? size * 0.38 : -size * 0.18
+            let script = run[MathScriptAttribute.self]
+            let isMath = run[MathSpanAttribute.self] == true || run[MathDisplayAttribute.self] == true
+            guard isMath || script != nil else { continue }
+            let mathSize = size * MarkdownStyle.mathScale * (script == nil ? 1 : 0.72)
+            styled[run.range].swiftUI.font = .custom(MarkdownStyle.mathFont, fixedSize: mathSize.rounded())
+            if let script {
+                styled[run.range].swiftUI.baselineOffset = script == .sup ? size * 0.38 : -size * 0.18
+            }
         }
         return styled
     }
@@ -566,6 +572,10 @@ enum MarkdownStyle {
     static let bodySize: CGFloat = 15
     static let tableSize: CGFloat = 14
     static let displayMathSize: CGFloat = 16
+    /// STIX Two Math ships with macOS and covers every symbol and accent we emit.
+    static let mathFont = "STIXTwoMath-Regular"
+    /// STIX's x-height is about 10% smaller than SF Pro's.
+    static let mathScale: CGFloat = 1.1
 
     static func headingSize(_ level: Int) -> CGFloat {
         switch level {

@@ -2,9 +2,9 @@ import Foundation
 
 // Inline math the Apple way: LaTeX inside `$…$`, `$$…$$`, `\(…\)` and `\[…\]` is
 // rewritten to Unicode text plus Foundation's Markdown extended attributes
-// (`^[2](script: 'sup')`, `^[…](mathDisplay: true)`). The Markdown parser decodes
-// those into the custom attributes below, and the block renderer turns `script`
-// runs into smaller, raised or lowered text. Fractions, roots and accents become
+// (`^[…](math: true)`, `^[2](script: 'sup')`, `^[…](mathDisplay: true)`). The
+// Markdown parser decodes those into the custom attributes below, and the block
+// renderer draws math runs in STIX Two Math and `script` runs smaller, raised or lowered. Fractions, roots and accents become
 // their linear Unicode forms (a/b, √x, x⃗); environments (`\begin…`) stay as source.
 
 enum MathScriptAttribute: CodableAttributedStringKey, MarkdownDecodableAttributedStringKey {
@@ -12,6 +12,13 @@ enum MathScriptAttribute: CodableAttributedStringKey, MarkdownDecodableAttribute
     static let name = "script"
 }
 
+/// Marks inline math, so it can be drawn in the math font.
+enum MathSpanAttribute: CodableAttributedStringKey, MarkdownDecodableAttributedStringKey {
+    typealias Value = Bool
+    static let name = "math"
+}
+
+/// Marks an equation alone on its line; implies math.
 enum MathDisplayAttribute: CodableAttributedStringKey, MarkdownDecodableAttributedStringKey {
     typealias Value = Bool
     static let name = "mathDisplay"
@@ -20,6 +27,7 @@ enum MathDisplayAttribute: CodableAttributedStringKey, MarkdownDecodableAttribut
 extension AttributeScopes {
     struct ArityAttributes: AttributeScope {
         let script: MathScriptAttribute
+        let math: MathSpanAttribute
         let mathDisplay: MathDisplayAttribute
         let foundation: FoundationAttributes
         let swiftUI: SwiftUIAttributes
@@ -36,7 +44,7 @@ enum MathConverter {
         guard let pieces = try? reader.sequence(closing: nil) else { return nil }
         let body = render(normalize(pieces))
         guard !body.isEmpty else { return nil }
-        return display ? "^[\(body)](mathDisplay: true)" : body
+        return display ? "^[\(body)](mathDisplay: true)" : "^[\(body)](math: true)"
     }
 
     // MARK: Pieces
