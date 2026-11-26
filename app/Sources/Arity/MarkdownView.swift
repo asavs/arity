@@ -555,6 +555,7 @@ private struct MarkdownBlockView: View {
                 .font(headingFont(level))
                 .foregroundStyle(level >= 5 ? .secondary : .primary)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .leading)
                 .padding(.top, level <= 2 ? 6 : 2)
 
         case let .paragraph(text):
@@ -562,6 +563,7 @@ private struct MarkdownBlockView: View {
                 .font(.system(size: MarkdownStyle.bodySize))
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .leading)
 
         case let .list(ordered, items):
             MarkdownListView(ordered: ordered, items: items, depth: listDepth)
@@ -591,7 +593,7 @@ private struct MarkdownBlockView: View {
                 .font(.system(size: MarkdownStyle.displayMathSize))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(maxWidth: MarkdownStyle.proseWidth, alignment: .center)
                 .padding(.vertical, 2)
         }
     }
@@ -606,6 +608,10 @@ enum MarkdownStyle {
     static let bodySize: CGFloat = 15
     static let tableSize: CGFloat = 14
     static let displayMathSize: CGFloat = 16
+    /// Longest line for running text: about 90 characters at 15pt, against about
+    /// 110 across the full 760pt chat column. Tables and code blocks still use the
+    /// full column.
+    static let proseWidth: CGFloat = 620
     /// STIX Two Math ships with macOS and covers every symbol and accent we emit.
     static let mathFont = "STIXTwoMath-Regular"
     /// STIX's x-height is about 10% smaller than SF Pro's.
