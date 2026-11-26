@@ -4,7 +4,9 @@ import Foundation
 // rewritten to Unicode text plus Foundation's Markdown extended attributes
 // (`^[…](math: true)`, `^[2](script: 'sup')`, `^[…](mathDisplay: true)`). The
 // Markdown parser decodes those into the custom attributes below, and the block
-// renderer draws math runs in STIX Two Math and `script` runs smaller, raised or lowered. Fractions, roots and accents become
+// renderer draws math runs in STIX Two Math and `script` runs smaller, raised or
+// lowered. Word-like pieces (`\text{…}`, multi-letter names, plain numbers) are
+// tagged `mathWord` and keep the body font. Fractions, roots and accents become
 // their linear Unicode forms (a/b, √x, x⃗); environments (`\begin…`) stay as source.
 
 enum MathScriptAttribute: CodableAttributedStringKey, MarkdownDecodableAttributedStringKey {
@@ -18,6 +20,13 @@ enum MathSpanAttribute: CodableAttributedStringKey, MarkdownDecodableAttributedS
     static let name = "math"
 }
 
+/// Marks the word-like part of a math span (`\text{…}`, multi-letter names, plain
+/// numbers), which is drawn in the body font rather than the math font.
+enum MathWordAttribute: CodableAttributedStringKey, MarkdownDecodableAttributedStringKey {
+    typealias Value = Bool
+    static let name = "mathWord"
+}
+
 /// Marks an equation alone on its line; implies math.
 enum MathDisplayAttribute: CodableAttributedStringKey, MarkdownDecodableAttributedStringKey {
     typealias Value = Bool
@@ -28,6 +37,7 @@ extension AttributeScopes {
     struct ArityAttributes: AttributeScope {
         let script: MathScriptAttribute
         let math: MathSpanAttribute
+        let mathWord: MathWordAttribute
         let mathDisplay: MathDisplayAttribute
         let foundation: FoundationAttributes
         let swiftUI: SwiftUIAttributes
@@ -50,44 +60,132 @@ enum MathConverter {
     // MARK: Pieces
 
     enum Piece: Equatable {
+        /// Math drawn in the math font.
         case text(String)
+        /// Words drawn in the body font.
+        case word(String)
         case script(MathScriptAttribute.Value, String)
+
+        func mapText(_ transform: (String) -> String) -> Piece {
+            switch self {
+            case let .text(text): .text(transform(text))
+            case let .word(text): .word(transform(text))
+            case .script: self
+            }
+        }
     }
 
     private static func render(_ pieces: [Piece]) -> String {
         var out = ""
+        var afterWord = false
         for piece in pieces {
             switch piece {
             case let .text(text):
                 out += escape(text)
+                afterWord = false
+            case let .word(text):
+                out += "^[\(escape(text))](mathWord: true)"
+                afterWord = true
             case let .script(kind, text):
-                out += "^[\(escape(text))](script: '\(kind.rawValue)')"
+                // A label (`P_{pos}`) or a word's number (`\text{Tag}_1`) reads as text.
+                let isNumber = text.allSatisfy { $0.isNumber || $0 == "." }
+                let word = isWordLike(text) && (!isNumber || afterWord) ? ", mathWord: true" : ""
+                out += "^[\(escape(text))](script: '\(kind.rawValue)'\(word))"
             }
         }
         return out
     }
 
-    /// Collapses whitespace runs and trims the ends.
+    /// Collapses whitespace runs, trims the ends and splits math text into words
+    /// and symbols.
     private static func normalize(_ pieces: [Piece]) -> [Piece] {
-        var out: [Piece] = []
-        for piece in pieces {
-            if case let .text(text) = piece, case let .text(previous)? = out.last {
-                out[out.count - 1] = .text(previous + text)
-            } else {
-                out.append(piece)
+        var out = merged(pieces).map { piece -> Piece in
+            switch piece {
+            case let .text(text): .text(text.replacing(#/[ \t\n]+/#, with: " "))
+            case let .word(text): .word(text.replacing(#/[ \t\n]+/#, with: " "))
+            case .script: piece
             }
         }
-        out = out.map {
-            guard case let .text(text) = $0 else { return $0 }
-            return .text(text.replacing(#/[ \t\n]+/#, with: " "))
+        if let first = out.first {
+            out[0] = first.mapText { String($0.drop(while: { $0 == " " })) }
         }
-        if case let .text(first)? = out.first {
-            out[0] = .text(String(first.drop(while: { $0 == " " })))
+        if let last = out.last {
+            out[out.count - 1] = last.mapText { String($0.reversed().drop(while: { $0 == " " }).reversed()) }
         }
-        if case let .text(last)? = out.last {
-            out[out.count - 1] = .text(String(last.reversed().drop(while: { $0 == " " }).reversed()))
+        out = out.flatMap { piece -> [Piece] in
+            if case let .text(text) = piece { return segment(text) }
+            return [piece]
         }
-        return out.filter { $0 != .text("") }
+        // A span of nothing but words, numbers and punctuation, such as `$145.3$`
+        // or `$(123.4, 45.2, -99.1)$`, reads as plain text.
+        let hasContent = out.contains { piece in
+            switch piece {
+            case .word: true
+            case let .text(text): text.contains { $0.isASCII && $0.isNumber }
+            case .script: false
+            }
+        }
+        let allPlain = out.allSatisfy { piece in
+            switch piece {
+            case let .text(text): text.allSatisfy { plainPunctuation.contains($0) || ($0.isASCII && $0.isNumber) }
+            case .word: true
+            case .script: false
+            }
+        }
+        if hasContent, allPlain {
+            out = [.word(plain(out).replacing(#/ {2,}/#, with: " "))]
+        }
+        return merged(out).filter { $0 != .text("") && $0 != .word("") }
+    }
+
+    private static func merged(_ pieces: [Piece]) -> [Piece] {
+        var out: [Piece] = []
+        for piece in pieces {
+            switch (out.last, piece) {
+            case let (.text(previous)?, .text(text)): out[out.count - 1] = .text(previous + text)
+            case let (.word(previous)?, .word(text)): out[out.count - 1] = .word(previous + text)
+            default: out.append(piece)
+            }
+        }
+        return out
+    }
+
+    private static let plainPunctuation = Set(" \u{2009}\u{00A0},.;:()[]−/%")
+
+    /// Splits math text into words (runs of three or more Latin letters, such as
+    /// `ObjX` or `max`) and the rest: variables and their products (`x`, `mc`),
+    /// numbers, Greek, operators.
+    private static func segment(_ text: String) -> [Piece] {
+        let chars = Array(text)
+        var out: [Piece] = []
+        var math = ""
+        var i = 0
+        while i < chars.count {
+            var j = i
+            while j < chars.count, chars[j].isASCII, chars[j].isLetter { j += 1 }
+            if j - i >= 3 {
+                if !math.isEmpty { out.append(.text(math)); math = "" }
+                out.append(.word(String(chars[i..<j])))
+                i = j
+            } else {
+                let end = max(j, i + 1)
+                math += String(chars[i..<end])
+                i = end
+            }
+        }
+        if !math.isEmpty { out.append(.text(math)) }
+        return out
+    }
+
+    /// Whether a script reads as a word or label (`HR`, `pos`, `1`, `Time/Day`)
+    /// rather than math (`t+1`, `i`).
+    static func isWordLike(_ text: String) -> Bool {
+        guard let first = text.first, first.isASCII, first.isLetter || first.isNumber else { return false }
+        guard text.allSatisfy({ ($0.isASCII && ($0.isLetter || $0.isNumber)) || " _./-".contains($0) }) else {
+            return false
+        }
+        if text.allSatisfy({ $0.isNumber || $0 == "." }) { return true }
+        return text.contains(#/[A-Za-z]{2}/#)
     }
 
     /// Backslash-escapes ASCII punctuation so Markdown shows it literally.
@@ -103,7 +201,7 @@ enum MathConverter {
     static func plain(_ pieces: [Piece]) -> String {
         pieces.map {
             switch $0 {
-            case let .text(text): text
+            case let .text(text), let .word(text): text
             case let .script(kind, text): (kind == .sup ? "^" : "_") + text
             }
         }.joined()
@@ -229,10 +327,14 @@ enum MathConverter {
                 let root: [Piece] = index.isEmpty ? [] : [.script(.sup, MathConverter.flatScript(index))]
                 return root + [.text("√")] + MathConverter.grouped(radicand)
             case "text", "textrm", "textnormal", "mbox", "textit", "textbf", "texttt", "textsf":
-                return [.text(try rawGroup())]
-            case "mathrm", "mathit", "mathbf", "mathsf", "mathtt", "boldsymbol", "bm", "operatorname", "mathcal",
-                 "mathscr", "mathfrak":
+                return [.word(try rawGroup())]
+            case "mathrm", "mathsf", "mathtt", "operatorname":
+                // Upright roman: the body font, unless it wraps more than plain text.
                 if name == "operatorname", i < chars.count, chars[i] == "*" { i += 1 }
+                let argument = try argument()
+                let isPlain = argument.allSatisfy { if case .script = $0 { false } else { true } }
+                return isPlain ? [.word(MathConverter.plain(argument))] : argument
+            case "mathit", "mathbf", "boldsymbol", "bm", "mathcal", "mathscr", "mathfrak":
                 return try argument()
             case "mathbb":
                 return try argument().map {
@@ -274,7 +376,7 @@ enum MathConverter {
                  "smash", "ensuremath", "substack", "emph", "pmb":
                 return try argument()
             case "hbox", "fbox", "textup", "textsc", "textsl":
-                return [.text(try rawGroup())]
+                return [.word(try rawGroup())]
             case "textsuperscript":
                 return [.script(.sup, MathConverter.flatScript(try argument()))]
             case "textsubscript":
@@ -327,7 +429,7 @@ enum MathConverter {
     fileprivate static func flatScript(_ pieces: [Piece]) -> String {
         pieces.map {
             switch $0 {
-            case let .text(text): return text
+            case let .text(text), let .word(text): return text
             case let .script(kind, text):
                 let map = kind == .sup ? superscripts : subscripts
                 let mapped = text.compactMap { map[$0] }

@@ -199,15 +199,21 @@ enum MarkdownParser {
 
     /// Draws math runs (`math` / `mathDisplay`) in STIX Two Math, scaled to match
     /// SF's x-height at the given point size, and `script` runs smaller and raised
-    /// or lowered.
+    /// or lowered. Word-like runs (`mathWord`) keep the surrounding font.
     private static func styleMath(_ text: AttributedString, size: CGFloat) -> AttributedString {
         var styled = text
         for run in text.runs {
             let script = run[MathScriptAttribute.self]
             let isMath = run[MathSpanAttribute.self] == true || run[MathDisplayAttribute.self] == true
             guard isMath || script != nil else { continue }
-            let mathSize = size * MarkdownStyle.mathScale * (script == nil ? 1 : 0.72)
-            styled[run.range].swiftUI.font = .custom(MarkdownStyle.mathFont, fixedSize: mathSize.rounded())
+            if run[MathWordAttribute.self] == true {
+                if script != nil {
+                    styled[run.range].swiftUI.font = .system(size: (size * 0.75).rounded())
+                }
+            } else {
+                let mathSize = size * MarkdownStyle.mathScale * (script == nil ? 1 : 0.72)
+                styled[run.range].swiftUI.font = .custom(MarkdownStyle.mathFont, fixedSize: mathSize.rounded())
+            }
             if let script {
                 styled[run.range].swiftUI.baselineOffset = script == .sup ? size * 0.38 : -size * 0.18
             }
