@@ -1,15 +1,18 @@
 //! SQLite event spine, projections, epoch fencing, and replay.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+use crate::catalog;
+use crate::secrets;
 use crate::types::{
-    DeliveryMode, DeliveryRow, DeliveryState, Entry, EntryKind, InterruptReason, ProviderConfig,
-    RateLimitRecord, StoreError, ThreadRow, ThreadStatus, TokenUsage, ToolCallItem,
+    AccountConfig, AuthKind, CanonicalModelRow, CostTier, DailyUsage, DeliveryMode, DeliveryRow,
+    DeliveryState, Entry, EntryKind, InterruptReason, PlanModelRow, PlanProbe, ProviderConfig,
+    QuotaWindow, RateLimitRecord, StoreError, ThreadRow, ThreadStatus, TokenUsage, ToolCallItem,
     ToolReceiptStatus, WireCodec, now_ms,
 };
 
@@ -43,8 +46,29 @@ const THREAD_COLS: &str =
     "id, epoch, head_entry_id, model, source_dir, base_commit, base_tree_sha, last_tree_sha, status, stop_requested, updated_ms";
 const DELIVERY_COLS: &str =
     "entry_id, thread_id, request_id, mode, text, model_override, state, accepted_by, created_ms";
-const PROVIDER_COLS: &str = "name, url, wire, needs_key, key_name, session_header, models";
+const PROVIDER_SELECT: &str = "
+SELECT
+    p.name,
+    p.url,
+    p.wire,
+    p.needs_key,
+    p.key_name,
+    p.session_header,
+    p.models,
+    p.account_id,
+    p.plan_label,
+    p.enabled,
+    p.priority,
+    p.cost_tier,
+    COALESCE(a.auth_kind, CASE WHEN p.name = 'codex' THEN 'codex_oauth' WHEN p.needs_key != 0 THEN 'api_key' ELSE 'none' END)
+FROM providers p
+LEFT JOIN accounts a ON a.account_id = p.account_id
+";
+const ACCOUNT_COLS: &str = "account_id, vendor, label, auth_kind, secret_slot";
 const RATE_LIMIT_COLS: &str = "provider, limit_name, limit_val, remaining, reset_secs, observed_ms";
+const PLAN_PROBE_COLS: &str = "provider, reachable, last_checked_ms, last_error";
+const CANONICAL_MODEL_COLS: &str = "canonical_id, display_name, family, benchmark_rank";
+const PLAN_MODEL_COLS: &str = "provider, wire_model_id, canonical_id, source, discovered_ms";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS entries (
@@ -61,6 +85,7 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 CREATE INDEX IF NOT EXISTS idx_entries_thread_id ON entries(thread_id, id);
 CREATE INDEX IF NOT EXISTS idx_entries_parent_id ON entries(parent_id);
+CREATE INDEX IF NOT EXISTS idx_entries_kind_created ON entries(kind, created_ms);
 
 CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY,
@@ -98,6 +123,20 @@ CREATE TABLE IF NOT EXISTS runner_leases (
     active_pgid INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    account_id TEXT PRIMARY KEY,
+    vendor TEXT NOT NULL,
+    label TEXT NOT NULL,
+    auth_kind TEXT NOT NULL,
+    secret_slot TEXT NOT NULL,
+    created_ms INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS providers (
     name TEXT PRIMARY KEY,
     url TEXT NOT NULL,
@@ -105,8 +144,37 @@ CREATE TABLE IF NOT EXISTS providers (
     needs_key INTEGER NOT NULL,
     key_name TEXT NOT NULL,
     session_header TEXT,
-    models TEXT NOT NULL
+    models TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    plan_label TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 100,
+    cost_tier TEXT NOT NULL DEFAULT 'metered'
 );
+
+CREATE TABLE IF NOT EXISTS plan_probes (
+    provider TEXT PRIMARY KEY,
+    reachable INTEGER NOT NULL,
+    last_checked_ms INTEGER NOT NULL,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS canonical_models (
+    canonical_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    family TEXT NOT NULL DEFAULT '',
+    benchmark_rank INTEGER NOT NULL DEFAULT 1000
+);
+
+CREATE TABLE IF NOT EXISTS plan_models (
+    provider TEXT NOT NULL,
+    wire_model_id TEXT NOT NULL,
+    canonical_id TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'configured',
+    discovered_ms INTEGER,
+    PRIMARY KEY (provider, wire_model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_models_canonical ON plan_models(canonical_id);
 
 CREATE TABLE IF NOT EXISTS rate_limits (
     provider TEXT NOT NULL,
@@ -119,13 +187,40 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 "#;
 
+fn builtin_accounts() -> Vec<AccountConfig> {
+    let mk = |account_id: &str, vendor: &str, label: &str, auth_kind: AuthKind, secret_slot: &str| {
+        AccountConfig {
+            account_id: account_id.into(),
+            vendor: vendor.into(),
+            label: label.into(),
+            auth_kind,
+            secret_slot: secret_slot.into(),
+        }
+    };
+    vec![
+        mk("this-mac", "local", "This Mac", AuthKind::None, "mlx"),
+        mk("openai-codex", "openai", "OpenAI (ChatGPT)", AuthKind::CodexOauth, "codex"),
+        mk("openai-api", "openai", "OpenAI API", AuthKind::ApiKey, "openai"),
+        mk("opencode", "opencode", "OpenCode", AuthKind::ApiKey, "opencode"),
+        mk("nous", "nous", "Nous", AuthKind::ApiKey, "nous"),
+        mk("anthropic", "anthropic", "Anthropic", AuthKind::ApiKey, "anthropic"),
+        mk("google", "google", "Google", AuthKind::ApiKey, "google"),
+    ]
+}
+
 fn builtin_providers() -> Vec<ProviderConfig> {
+    #[allow(clippy::too_many_arguments)]
     let mk = |name: &str,
+              account_id: &str,
+              plan_label: &str,
               url: &str,
               wire: WireCodec,
               needs_key: bool,
               key_name: &str,
               session_header: Option<&str>,
+              priority: i32,
+              cost_tier: CostTier,
+              auth_kind: AuthKind,
               models: &[&str]| ProviderConfig {
         name: name.into(),
         url: url.into(),
@@ -134,75 +229,309 @@ fn builtin_providers() -> Vec<ProviderConfig> {
         key_name: key_name.into(),
         session_header: session_header.map(str::to_string),
         models: models.iter().map(|s| (*s).to_string()).collect(),
+        account_id: account_id.into(),
+        plan_label: plan_label.into(),
+        enabled: true,
+        priority,
+        cost_tier,
+        auth_kind,
     };
     vec![
         mk(
             "mlx",
+            "this-mac",
+            "Local MLX",
             "http://127.0.0.1:8080/v1",
             WireCodec::ChatCompletions,
             false,
             "mlx",
             None,
+            10,
+            CostTier::Local,
+            AuthKind::None,
             &[
                 "mlx-community/Qwen3.5-4B-MLX-4bit",
                 "mlx-community/gemma-4-e4b-it-4bit",
             ],
         ),
         mk(
-            "openai",
-            "https://api.openai.com/v1",
-            WireCodec::Responses,
-            true,
-            "openai",
-            None,
-            &["gpt-4.1", "gpt-4.1-mini", "o4-mini"],
-        ),
-        mk(
-            "openai-chat",
-            "https://api.openai.com/v1",
-            WireCodec::ChatCompletions,
-            true,
-            "openai",
-            None,
-            &["gpt-4.1", "gpt-4.1-mini"],
-        ),
-        mk(
             "codex",
+            "openai-codex",
+            "ChatGPT Sign-In",
             "https://api.openai.com/v1",
             WireCodec::Responses,
             false,
             "codex",
             None,
+            20,
+            CostTier::Subscription,
+            AuthKind::CodexOauth,
             &["gpt-6.1-terra", "gpt-6.2-sol"],
         ),
         mk(
-            "nous",
-            "https://inference-api.nousresearch.com/v1",
-            WireCodec::ChatCompletions,
-            true,
-            "nous",
-            None,
-            &["Hermes-4-70B", "Hermes-4-405B", "Hermes-4.3-36B"],
-        ),
-        mk(
-            "opencode",
-            "https://opencode.ai/inference/openai/v1",
-            WireCodec::ChatCompletions,
-            true,
-            "opencode",
-            None,
-            &[],
-        ),
-        mk(
             "opencode-go",
+            "opencode",
+            "Go",
             "https://opencode.ai/inference/go/openai/v1",
             WireCodec::ChatCompletions,
             true,
             "opencode",
             Some("x-opencode-session"),
-            &[],
+            30,
+            CostTier::Subscription,
+            AuthKind::ApiKey,
+            &["kimi-k3"],
+        ),
+        mk(
+            "nous-free",
+            "nous",
+            "Free (:free)",
+            "https://inference-api.nousresearch.com/v1",
+            WireCodec::ChatCompletions,
+            true,
+            "nous",
+            None,
+            40,
+            CostTier::Free,
+            AuthKind::ApiKey,
+            &["Hermes-4-70B:free", "Hermes-4.3-36B:free"],
+        ),
+        mk(
+            "openai",
+            "openai-api",
+            "Responses API",
+            "https://api.openai.com/v1",
+            WireCodec::Responses,
+            true,
+            "openai",
+            None,
+            60,
+            CostTier::Metered,
+            AuthKind::ApiKey,
+            &["gpt-4.1", "gpt-4.1-mini", "o4-mini"],
+        ),
+        mk(
+            "openai-chat",
+            "openai-api",
+            "Chat Completions",
+            "https://api.openai.com/v1",
+            WireCodec::ChatCompletions,
+            true,
+            "openai",
+            None,
+            70,
+            CostTier::Metered,
+            AuthKind::ApiKey,
+            &["gpt-4.1", "gpt-4.1-mini"],
+        ),
+        mk(
+            "opencode",
+            "opencode",
+            "Zen",
+            "https://opencode.ai/inference/openai/v1",
+            WireCodec::ChatCompletions,
+            true,
+            "opencode",
+            None,
+            80,
+            CostTier::Metered,
+            AuthKind::ApiKey,
+            &["kimi-k3", "deepseek-v3"],
+        ),
+        mk(
+            "nous",
+            "nous",
+            "Paid",
+            "https://inference-api.nousresearch.com/v1",
+            WireCodec::ChatCompletions,
+            true,
+            "nous",
+            None,
+            85,
+            CostTier::Metered,
+            AuthKind::ApiKey,
+            &["Hermes-4-70B", "Hermes-4-405B", "Hermes-4.3-36B"],
+        ),
+        mk(
+            "anthropic",
+            "anthropic",
+            "Anthropic API (0.0.4 wire)",
+            "https://api.anthropic.com/v1",
+            WireCodec::AnthropicMessages,
+            true,
+            "anthropic",
+            None,
+            90,
+            CostTier::Metered,
+            AuthKind::ApiKey,
+            &["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"],
+        ),
+        mk(
+            "google",
+            "google",
+            "Gemini API (0.0.4 wire)",
+            "https://generativelanguage.googleapis.com/v1beta",
+            WireCodec::GoogleGemini,
+            true,
+            "google",
+            None,
+            95,
+            CostTier::Metered,
+            AuthKind::ApiKey,
+            &["gemini-2.5-pro", "gemini-2.5-flash"],
         ),
     ]
+}
+
+fn ensure_provider_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(providers)")?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let additive = [
+        ("account_id", "TEXT NOT NULL DEFAULT ''"),
+        ("plan_label", "TEXT NOT NULL DEFAULT ''"),
+        ("enabled", "INTEGER NOT NULL DEFAULT 1"),
+        ("priority", "INTEGER NOT NULL DEFAULT 100"),
+        ("cost_tier", "TEXT NOT NULL DEFAULT 'metered'"),
+    ];
+    for (col, ddl) in additive {
+        if !existing.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE providers ADD COLUMN {col} {ddl}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_0_0_2_accounts_and_catalog(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let migrated: Option<String> = tx
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'migration_0_0_2_accounts'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if migrated.is_some() {
+        return Ok(());
+    }
+
+    let now = now_ms();
+    for acc in builtin_accounts() {
+        tx.execute(
+            "INSERT OR IGNORE INTO accounts (account_id, vendor, label, auth_kind, secret_slot, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                acc.account_id,
+                acc.vendor,
+                acc.label,
+                acc.auth_kind.as_str(),
+                acc.secret_slot,
+                now
+            ],
+        )?;
+    }
+
+    for cm in catalog::seeded_canonical_models() {
+        upsert_canonical_model_tx(tx, &cm)?;
+    }
+
+    let existing_names: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM providers")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+
+    for builtin in builtin_providers() {
+        if !existing_names.contains(&builtin.name) {
+            upsert_provider_tx(tx, &builtin)?;
+        } else {
+            tx.execute(
+                "UPDATE providers
+                 SET account_id = CASE WHEN account_id = '' THEN ?2 ELSE account_id END,
+                     plan_label = CASE WHEN plan_label = '' THEN ?3 ELSE plan_label END,
+                     priority = CASE WHEN priority = 100 THEN ?4 ELSE priority END,
+                     cost_tier = CASE WHEN cost_tier = 'metered' THEN ?5 ELSE cost_tier END
+                 WHERE name = ?1",
+                params![
+                    builtin.name,
+                    builtin.account_id,
+                    builtin.plan_label,
+                    builtin.priority,
+                    builtin.cost_tier.as_str(),
+                ],
+            )?;
+        }
+    }
+
+    let unlinked: Vec<(String, String, bool, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, url, needs_key, key_name FROM providers WHERE account_id = '' ORDER BY name ASC",
+        )?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+
+    for (name, url, needs_key, key_name) in unlinked {
+        let slot = if key_name.trim().is_empty() {
+            name.clone()
+        } else {
+            key_name.clone()
+        };
+        let auth_kind = if needs_key {
+            AuthKind::ApiKey
+        } else {
+            AuthKind::None
+        };
+        let local = catalog::is_local_url(&url);
+        let account_id = format!("custom-{slot}");
+        let tier = if local {
+            CostTier::Local
+        } else {
+            CostTier::Metered
+        };
+        let prio = if local { 15 } else { 110 };
+        tx.execute(
+            "INSERT OR IGNORE INTO accounts (account_id, vendor, label, auth_kind, secret_slot, created_ms)
+             VALUES (?1, 'custom', ?2, ?3, ?4, ?5)",
+            params![account_id, slot, auth_kind.as_str(), slot, now],
+        )?;
+        tx.execute(
+            "UPDATE providers
+             SET account_id = ?2,
+                 plan_label = CASE WHEN plan_label = '' THEN ?3 ELSE plan_label END,
+                 priority = CASE WHEN priority = 100 THEN ?4 ELSE priority END,
+                 cost_tier = ?5
+             WHERE name = ?1",
+            params![name, account_id, name, prio, tier.as_str()],
+        )?;
+    }
+
+    let all_providers: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT name, models FROM providers")?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (name, models_json) in all_providers {
+        let models: Vec<String> = serde_json::from_str(&models_json).unwrap_or_default();
+        sync_configured_plan_models_tx(tx, &name, &models)?;
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migration_0_0_2_accounts', '1')",
+        [],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -221,12 +550,8 @@ impl Store {
         conn.execute_batch(SCHEMA_SQL)?;
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))?;
-        if count == 0 {
-            for p in builtin_providers() {
-                upsert_provider_tx(&tx, &p)?;
-            }
-        }
+        ensure_provider_columns(&tx)?;
+        migrate_0_0_2_accounts_and_catalog(&tx)?;
         tx.commit()?;
 
         Ok(Self { data_dir: data_dir.to_path_buf(), conn })
@@ -293,8 +618,235 @@ impl Store {
         read_lease_conn(&self.conn, thread_id)
     }
 
+    pub fn list_accounts(&self) -> Result<Vec<AccountConfig>, StoreError> {
+        let sql = format!(
+            "SELECT {ACCOUNT_COLS} FROM accounts ORDER BY
+                CASE vendor
+                    WHEN 'local' THEN 0
+                    WHEN 'openai' THEN 1
+                    WHEN 'opencode' THEN 2
+                    WHEN 'nous' THEN 3
+                    WHEN 'anthropic' THEN 4
+                    WHEN 'google' THEN 5
+                    ELSE 6
+                END,
+                created_ms ASC,
+                label ASC,
+                account_id ASC"
+        );
+        collect_rows(&self.conn, &sql, [], row_to_account)
+    }
+
+    pub fn get_account(&self, account_id: &str) -> Result<Option<AccountConfig>, StoreError> {
+        let sql = format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE account_id = ?1");
+        self.conn
+            .query_row(&sql, params![account_id], row_to_account)
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn upsert_account(&mut self, a: &AccountConfig) -> Result<(), StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_account_tx(&tx, a)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn rename_account(&mut self, account_id: &str, new_label: &str) -> Result<bool, StoreError> {
+        let label = new_label.trim();
+        if label.is_empty() {
+            return Err(StoreError::Other(anyhow::anyhow!("account label must not be empty")));
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE accounts SET label = ?2 WHERE account_id = ?1",
+            params![account_id, label],
+        )?;
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    /// Atomically create a new account and its initial plan in a single IMMEDIATE transaction,
+    /// guaranteeing unique account_id, plan_name, and isolated OAuth/API secret slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_account_with_plan(
+        &mut self,
+        vendor: &str,
+        label: &str,
+        auth_kind: AuthKind,
+        requested_slot: Option<&str>,
+        requested_plan_name: Option<&str>,
+        requested_plan_label: Option<&str>,
+        url: &str,
+        wire: WireCodec,
+        cost_tier: CostTier,
+        models: &[String],
+    ) -> Result<AccountConfig, StoreError> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(StoreError::Other(anyhow::anyhow!("account label is required")));
+        }
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(StoreError::Other(anyhow::anyhow!("endpoint url is required")));
+        }
+        let vendor_clean = {
+            let v = vendor.trim().to_ascii_lowercase();
+            if v.is_empty() { "custom".to_string() } else { v }
+        };
+
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_accounts: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT account_id FROM accounts")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let existing_plans: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT name FROM providers")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let occupied_oauth_slots: HashSet<String> = {
+            let mut stmt =
+                tx.prepare("SELECT secret_slot FROM accounts WHERE auth_kind = 'codex_oauth'")?;
+            stmt.query_map([], |r| Ok(secrets::codex_auth::canonical_slot_key(&r.get::<_, String>(0)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let occupied_api_slots: HashSet<String> = {
+            let mut stmt =
+                tx.prepare("SELECT secret_slot FROM accounts WHERE auth_kind = 'api_key'")?;
+            stmt.query_map([], |r| Ok(r.get::<_, String>(0)?.trim().to_ascii_lowercase()))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+
+        let slug = slugify_id(label);
+        let account_id = unique_id(&format!("{vendor_clean}-{slug}"), &existing_accounts);
+
+        let secret_slot = match auth_kind {
+            AuthKind::None => String::new(),
+            AuthKind::CodexOauth => match requested_slot.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => {
+                    secrets::codex_auth::auth_path_for_slot(&self.data_dir, explicit)
+                        .map_err(StoreError::Other)?;
+                    let canon = secrets::codex_auth::canonical_slot_key(explicit);
+                    if occupied_oauth_slots.contains(&canon) {
+                        return Err(StoreError::Other(anyhow::anyhow!(
+                            "Codex OAuth slot '{explicit}' is already used by another account; pick a distinct slot"
+                        )));
+                    }
+                    canon
+                }
+                None => unique_id(&format!("codex-{slug}"), &occupied_oauth_slots),
+            },
+            AuthKind::ApiKey => match requested_slot.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => explicit.to_string(),
+                None => unique_id(&account_id, &occupied_api_slots),
+            },
+        };
+
+        let acc = AccountConfig {
+            account_id: account_id.clone(),
+            vendor: vendor_clean.clone(),
+            label: label.to_string(),
+            auth_kind,
+            secret_slot: secret_slot.clone(),
+        };
+        upsert_account_tx(&tx, &acc)?;
+
+        let base_plan_name = match requested_plan_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => slugify_id(n),
+            None => match auth_kind {
+                AuthKind::CodexOauth => format!("codex-{slug}"),
+                _ => format!("{vendor_clean}-{slug}"),
+            },
+        };
+        let final_plan_name = unique_id(&base_plan_name, &existing_plans);
+        let final_plan_label = requested_plan_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match auth_kind {
+                AuthKind::CodexOauth => "ChatGPT Sign-In".to_string(),
+                AuthKind::None if catalog::is_local_url(url) => "Local Server".to_string(),
+                _ => "API".to_string(),
+            });
+
+        let priority = cost_tier.default_priority() + 5;
+        let plan = ProviderConfig {
+            name: final_plan_name,
+            url: url.to_string(),
+            wire,
+            needs_key: auth_kind == AuthKind::ApiKey,
+            key_name: secret_slot,
+            session_header: None,
+            models: models.to_vec(),
+            account_id,
+            plan_label: final_plan_label,
+            enabled: true,
+            priority,
+            cost_tier,
+            auth_kind,
+        };
+        upsert_provider_tx(&tx, &plan)?;
+        tx.commit()?;
+        Ok(acc)
+    }
+
+    /// Delete an account and its child plans. Returns the deleted AccountConfig and whether any
+    /// remaining account still references the same (auth_kind, secret_slot).
+    pub fn delete_account(
+        &mut self,
+        account_id: &str,
+    ) -> Result<Option<(AccountConfig, bool)>, StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<AccountConfig> = tx
+            .query_row(
+                &format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE account_id = ?1"),
+                params![account_id],
+                row_to_account,
+            )
+            .optional()?;
+        let Some(acc) = existing else {
+            return Ok(None);
+        };
+        let child_plans: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT name FROM providers WHERE account_id = ?1")?;
+            stmt.query_map(params![account_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for name in &child_plans {
+            delete_provider_tx(&tx, name)?;
+        }
+        tx.execute("DELETE FROM accounts WHERE account_id = ?1", params![account_id])?;
+
+        let slot_still_used: bool = if acc.secret_slot.is_empty() {
+            false
+        } else if acc.auth_kind == AuthKind::CodexOauth {
+            let target_canon = secrets::codex_auth::canonical_slot_key(&acc.secret_slot);
+            let mut stmt = tx.prepare("SELECT secret_slot FROM accounts WHERE auth_kind = 'codex_oauth'")?;
+            let others: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            others
+                .iter()
+                .any(|s| secrets::codex_auth::canonical_slot_key(s) == target_canon)
+        } else {
+            tx.query_row(
+                "SELECT 1 FROM accounts WHERE auth_kind = ?1 AND secret_slot = ?2 LIMIT 1",
+                params![acc.auth_kind.as_str(), acc.secret_slot],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false)
+        };
+
+        tx.commit()?;
+        Ok(Some((acc, slot_still_used)))
+    }
+
     pub fn get_provider(&self, name: &str) -> Result<Option<ProviderConfig>, StoreError> {
-        let sql = format!("SELECT {PROVIDER_COLS} FROM providers WHERE name = ?1");
+        let sql = format!("{PROVIDER_SELECT} WHERE p.name = ?1");
         self.conn
             .query_row(&sql, params![name], row_to_provider)
             .optional()
@@ -302,15 +854,256 @@ impl Store {
     }
 
     pub fn list_providers(&self) -> Result<Vec<ProviderConfig>, StoreError> {
-        let sql = format!("SELECT {PROVIDER_COLS} FROM providers ORDER BY name ASC");
+        let sql = format!("{PROVIDER_SELECT} ORDER BY p.priority ASC, p.name ASC");
         collect_rows(&self.conn, &sql, [], row_to_provider)
     }
 
     pub fn upsert_provider(&mut self, p: &ProviderConfig) -> Result<(), StoreError> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        upsert_provider_tx(&tx, p)?;
+        let mut normalized = p.clone();
+        if normalized.plan_label.trim().is_empty() {
+            normalized.plan_label = normalized.name.clone();
+        }
+        if normalized.account_id.trim().is_empty() {
+            let existing_acc: Option<String> = tx
+                .query_row(
+                    "SELECT account_id FROM providers WHERE name = ?1",
+                    params![normalized.name],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .filter(|s: &String| !s.is_empty());
+
+            if let Some(acc) = existing_acc {
+                normalized.account_id = acc;
+            } else {
+                let slot = if normalized.key_name.trim().is_empty() {
+                    normalized.name.clone()
+                } else {
+                    normalized.key_name.clone()
+                };
+                let auth_kind = if normalized.auth_kind != AuthKind::None {
+                    normalized.auth_kind
+                } else if normalized.name == "codex" {
+                    AuthKind::CodexOauth
+                } else if normalized.needs_key {
+                    AuthKind::ApiKey
+                } else {
+                    AuthKind::None
+                };
+                let acc_id = format!("custom-{slot}");
+                tx.execute(
+                    "INSERT OR IGNORE INTO accounts (account_id, vendor, label, auth_kind, secret_slot, created_ms)
+                     VALUES (?1, 'custom', ?2, ?3, ?4, ?5)",
+                    params![acc_id, slot, auth_kind.as_str(), slot, now_ms()],
+                )?;
+                normalized.account_id = acc_id;
+                normalized.auth_kind = auth_kind;
+            }
+        } else {
+            let acc_row: Option<AccountConfig> = tx
+                .query_row(
+                    &format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE account_id = ?1"),
+                    params![normalized.account_id],
+                    row_to_account,
+                )
+                .optional()?;
+            if let Some(acc) = acc_row {
+                normalized.auth_kind = acc.auth_kind;
+                if acc.auth_kind == AuthKind::None && !normalized.needs_key {
+                    normalized.key_name.clear();
+                } else if normalized.key_name.trim().is_empty() {
+                    normalized.key_name = acc.secret_slot.clone();
+                }
+            } else {
+                let slot = if normalized.auth_kind == AuthKind::None && !normalized.needs_key {
+                    String::new()
+                } else if normalized.key_name.trim().is_empty() {
+                    normalized.account_id.clone()
+                } else {
+                    normalized.key_name.clone()
+                };
+                let auth_kind = if normalized.auth_kind != AuthKind::None {
+                    normalized.auth_kind
+                } else if normalized.needs_key {
+                    AuthKind::ApiKey
+                } else {
+                    AuthKind::None
+                };
+                tx.execute(
+                    "INSERT INTO accounts (account_id, vendor, label, auth_kind, secret_slot, created_ms)
+                     VALUES (?1, 'custom', ?2, ?3, ?4, ?5)",
+                    params![
+                        normalized.account_id,
+                        normalized.account_id,
+                        auth_kind.as_str(),
+                        slot,
+                        now_ms()
+                    ],
+                )?;
+            }
+        }
+        if normalized.auth_kind == AuthKind::CodexOauth {
+            let slot = if normalized.key_name.is_empty() {
+                "codex"
+            } else {
+                normalized.key_name.as_str()
+            };
+            secrets::codex_auth::auth_path_for_slot(&self.data_dir, slot)
+                .map_err(StoreError::Other)?;
+        }
+        let prev_url: Option<String> = tx
+            .query_row(
+                "SELECT url FROM providers WHERE name = ?1",
+                params![normalized.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(old) = prev_url
+            && old != normalized.url
+        {
+            tx.execute("DELETE FROM plan_probes WHERE provider = ?1", params![normalized.name])?;
+            tx.execute(
+                "DELETE FROM plan_models WHERE provider = ?1 AND source = 'discovered'",
+                params![normalized.name],
+            )?;
+        }
+        upsert_provider_tx(&tx, &normalized)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn set_plan_enabled(&mut self, name: &str, enabled: bool) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE providers SET enabled = ?2 WHERE name = ?1",
+            params![name, i64::from(enabled)],
+        )?;
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    pub fn delete_provider(&mut self, name: &str) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = delete_provider_tx(&tx, name)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn set_plan_priorities(&mut self, ordered_names: &[String]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT name FROM providers ORDER BY priority ASC, name ASC")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
+        let mut final_order: Vec<String> = Vec::with_capacity(existing.len());
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for name in ordered_names {
+            let trimmed = name.trim();
+            if existing_set.contains(trimmed) && seen.insert(trimmed.to_string()) {
+                final_order.push(trimmed.to_string());
+            }
+        }
+        for name in existing {
+            if seen.insert(name.clone()) {
+                final_order.push(name);
+            }
+        }
+
+        for (idx, name) in final_order.iter().enumerate() {
+            let prio = ((idx + 1) * 10) as i32;
+            tx.execute(
+                "UPDATE providers SET priority = ?2 WHERE name = ?1",
+                params![name, prio],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_plan_probe(&self, provider: &str) -> Result<Option<PlanProbe>, StoreError> {
+        let sql = format!("SELECT {PLAN_PROBE_COLS} FROM plan_probes WHERE provider = ?1");
+        self.conn
+            .query_row(&sql, params![provider], row_to_plan_probe)
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_plan_probes(&self) -> Result<Vec<PlanProbe>, StoreError> {
+        let sql = format!("SELECT {PLAN_PROBE_COLS} FROM plan_probes ORDER BY provider ASC");
+        collect_rows(&self.conn, &sql, [], row_to_plan_probe)
+    }
+
+    pub fn record_plan_probe(
+        &mut self,
+        provider: &str,
+        reachable: bool,
+        last_error: Option<&str>,
+        discovered_models: Option<&[String]>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        tx.execute(
+            "INSERT INTO plan_probes (provider, reachable, last_checked_ms, last_error)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider) DO UPDATE SET
+                 reachable = excluded.reachable,
+                 last_checked_ms = excluded.last_checked_ms,
+                 last_error = excluded.last_error",
+            params![provider, i64::from(reachable), ts, last_error],
+        )?;
+        if let Some(models) = discovered_models {
+            tx.execute(
+                "DELETE FROM plan_models WHERE provider = ?1 AND source = 'discovered'",
+                params![provider],
+            )?;
+            let mut seen = HashSet::new();
+            for raw in models {
+                let m = raw.trim();
+                if m.is_empty() || !seen.insert(m.to_string()) {
+                    continue;
+                }
+                let cm = catalog::canonicalize_wire_model(m);
+                upsert_canonical_model_tx(&tx, &cm)?;
+                tx.execute(
+                    "INSERT INTO plan_models (provider, wire_model_id, canonical_id, source, discovered_ms)
+                     VALUES (?1, ?2, ?3, 'discovered', ?4)
+                     ON CONFLICT(provider, wire_model_id) DO UPDATE SET
+                         canonical_id = excluded.canonical_id,
+                         discovered_ms = excluded.discovered_ms",
+                    params![provider, m, cm.canonical_id, ts],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_canonical_models(&self) -> Result<Vec<CanonicalModelRow>, StoreError> {
+        let sql = format!(
+            "SELECT {CANONICAL_MODEL_COLS} FROM canonical_models ORDER BY benchmark_rank ASC, display_name ASC"
+        );
+        collect_rows(&self.conn, &sql, [], row_to_canonical_model)
+    }
+
+    pub fn list_plan_models(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<Vec<PlanModelRow>, StoreError> {
+        if let Some(prov) = provider {
+            let sql = format!(
+                "SELECT {PLAN_MODEL_COLS} FROM plan_models WHERE provider = ?1 ORDER BY CASE source WHEN 'discovered' THEN 0 ELSE 1 END, wire_model_id ASC"
+            );
+            collect_rows(&self.conn, &sql, params![prov], row_to_plan_model)
+        } else {
+            let sql = format!(
+                "SELECT {PLAN_MODEL_COLS} FROM plan_models ORDER BY provider ASC, CASE source WHEN 'discovered' THEN 0 ELSE 1 END, wire_model_id ASC"
+            );
+            collect_rows(&self.conn, &sql, [], row_to_plan_model)
+        }
     }
 
     pub fn record_rate_limits(&mut self, limits: &[RateLimitRecord]) -> Result<(), StoreError> {
@@ -321,7 +1114,8 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(provider, limit_name) DO UPDATE SET
                      limit_val = excluded.limit_val, remaining = excluded.remaining,
-                     reset_secs = excluded.reset_secs, observed_ms = excluded.observed_ms",
+                     reset_secs = excluded.reset_secs, observed_ms = excluded.observed_ms
+                 WHERE excluded.observed_ms >= rate_limits.observed_ms",
                 params![
                     r.provider,
                     r.limit_name,
@@ -351,6 +1145,237 @@ impl Store {
             );
             collect_rows(&self.conn, &sql, [], row_to_rate_limit)
         }
+    }
+
+    pub fn list_quota_windows(
+        &self,
+        provider: Option<&str>,
+        at_ms: i64,
+    ) -> Result<Vec<QuotaWindow>, StoreError> {
+        let raw = self.list_rate_limits(provider)?;
+        Ok(raw
+            .iter()
+            .map(|r| catalog::evaluate_quota_window(r, at_ms))
+            .collect())
+    }
+
+    pub fn list_daily_usage(&self, at_ms: i64) -> Result<Vec<DailyUsage>, StoreError> {
+        let day_start = catalog::utc_day_start_ms(at_ms);
+        let day_end = day_start.saturating_add(catalog::MS_PER_DAY);
+        let utc_date = catalog::utc_date_string(at_ms);
+        let mut stmt = self.conn.prepare(
+            "SELECT body FROM entries WHERE kind = 'model.completed' AND created_ms >= ?1 AND created_ms < ?2 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![day_start, day_end], |r| r.get::<_, String>(0))?;
+        let mut by_provider: BTreeMap<String, DailyUsage> = BTreeMap::new();
+
+        for row in rows {
+            let body_str = row?;
+            let Ok(body) = serde_json::from_str::<Value>(&body_str) else {
+                continue;
+            };
+            let Some(model) = body.get("model").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((provider, _)) = model.split_once(':') else {
+                continue;
+            };
+            let provider = provider.trim();
+            if provider.is_empty() {
+                continue;
+            }
+            let usage = body
+                .get("usage")
+                .or_else(|| body.get("usage_json"))
+                .filter(|v| v.is_object());
+            let input = usage
+                .and_then(|u| u.get("input").or_else(|| u.get("input_tokens")).and_then(Value::as_u64))
+                .unwrap_or(0);
+            let cached = usage
+                .and_then(|u| u.get("cached").or_else(|| u.get("cached_tokens")).and_then(Value::as_u64))
+                .unwrap_or(0);
+            let output = usage
+                .and_then(|u| u.get("output").or_else(|| u.get("output_tokens")).and_then(Value::as_u64))
+                .unwrap_or(0);
+            let raw_total = usage
+                .and_then(|u| u.get("total").or_else(|| u.get("total_tokens")).and_then(Value::as_u64))
+                .unwrap_or(0);
+            let total = if raw_total > 0 {
+                raw_total
+            } else {
+                input.saturating_add(output)
+            };
+
+            let entry = by_provider
+                .entry(provider.to_string())
+                .or_insert_with(|| DailyUsage {
+                    provider: provider.to_string(),
+                    utc_date: utc_date.clone(),
+                    input_tokens: 0,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    total_tokens: 0,
+                    turns: 0,
+                });
+            entry.input_tokens = entry.input_tokens.saturating_add(input);
+            entry.cached_tokens = entry.cached_tokens.saturating_add(cached);
+            entry.output_tokens = entry.output_tokens.saturating_add(output);
+            entry.total_tokens = entry.total_tokens.saturating_add(total);
+            entry.turns = entry.turns.saturating_add(1);
+        }
+
+        Ok(by_provider.into_values().collect())
+    }
+
+    pub fn provider_is_ready(&self, p: &ProviderConfig, probes: &HashMap<String, PlanProbe>) -> bool {
+        if !p.enabled || !p.wire.is_supported() {
+            return false;
+        }
+        if p.auth_kind == AuthKind::CodexOauth || p.name == "codex" {
+            let slot = if p.key_name.is_empty() {
+                "codex"
+            } else {
+                p.key_name.as_str()
+            };
+            secrets::codex_auth::signed_in_slot(&self.data_dir, slot)
+        } else if catalog::is_local_url(&p.url) {
+            probes.get(&p.name).is_some_and(|pr| pr.reachable)
+        } else if p.needs_key || p.auth_kind == AuthKind::ApiKey {
+            let has_key = secrets::keys::get(&self.data_dir, &p.key_name).is_some();
+            if !has_key {
+                return false;
+            }
+            let auth_rejected = probes.get(&p.name).is_some_and(|pr| {
+                !pr.reachable
+                    && pr
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("HTTP 401") || e.starts_with("HTTP 403"))
+            });
+            !auth_rejected
+        } else {
+            true
+        }
+    }
+
+    pub fn provider_is_hidden_oauth(&self, p: &ProviderConfig) -> bool {
+        if p.auth_kind == AuthKind::CodexOauth || p.name == "codex" {
+            let slot = if p.key_name.is_empty() {
+                "codex"
+            } else {
+                p.key_name.as_str()
+            };
+            !secrets::codex_auth::signed_in_slot(&self.data_dir, slot)
+        } else {
+            false
+        }
+    }
+
+    /// Resolve a concrete <provider>:<wire_model_id> spec OR a canonical model id (optionally
+    /// pinned with via_plan) to a concrete wire spec suitable for durable entries.
+    pub fn resolve_model_spec(
+        &self,
+        input: &str,
+        via_plan: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Other(anyhow::anyhow!("model spec must not be empty")));
+        }
+
+        let via = via_plan.map(str::trim).filter(|s| !s.is_empty());
+        let providers = self.list_providers()?;
+        let probes: HashMap<String, PlanProbe> = self
+            .list_plan_probes()?
+            .into_iter()
+            .map(|p| (p.provider.clone(), p))
+            .collect();
+        let plan_models = self.list_plan_models(None)?;
+
+        let validate_via = |target_plan: &str| -> Result<&ProviderConfig, StoreError> {
+            let p = providers
+                .iter()
+                .find(|p| p.name == target_plan)
+                .ok_or_else(|| StoreError::Other(anyhow::anyhow!("unknown plan '{target_plan}'")))?;
+            if !p.enabled {
+                return Err(StoreError::Other(anyhow::anyhow!(
+                    "plan '{target_plan}' is disabled"
+                )));
+            }
+            if !p.wire.is_supported() {
+                return Err(StoreError::Other(anyhow::anyhow!(
+                    "plan '{target_plan}' uses wire '{}' planned for 0.0.4",
+                    p.wire.as_str()
+                )));
+            }
+            Ok(p)
+        };
+
+        if let Some((prov, wire_id)) = trimmed.split_once(':') {
+            let prov = prov.trim();
+            let wire_id = wire_id.trim();
+            if prov.is_empty() || wire_id.is_empty() {
+                return Err(StoreError::Other(anyhow::anyhow!(
+                    "model spec must be '<provider>:<model_id>', got '{trimmed}'"
+                )));
+            }
+            if let Some(target_plan) = via {
+                let _ = validate_via(target_plan)?;
+                let target_canonical = catalog::canonicalize_wire_model(wire_id).canonical_id;
+                if let Some(pm) = plan_models
+                    .iter()
+                    .find(|pm| pm.provider == target_plan && pm.canonical_id == target_canonical)
+                {
+                    return Ok(format!("{target_plan}:{}", pm.wire_model_id));
+                }
+                return Ok(format!("{target_plan}:{wire_id}"));
+            }
+            return Ok(format!("{prov}:{wire_id}"));
+        }
+
+        let target_canonical = catalog::canonicalize_wire_model(trimmed).canonical_id;
+
+        if let Some(target_plan) = via {
+            let _ = validate_via(target_plan)?;
+            if let Some(pm) = plan_models
+                .iter()
+                .find(|pm| pm.provider == target_plan && pm.canonical_id == target_canonical)
+            {
+                return Ok(format!("{target_plan}:{}", pm.wire_model_id));
+            }
+            return Ok(format!("{target_plan}:{trimmed}"));
+        }
+
+        let mut ready_match: Option<String> = None;
+        let mut fallback_match: Option<String> = None;
+        for p in &providers {
+            if !p.enabled || self.provider_is_hidden_oauth(p) {
+                continue;
+            }
+            let Some(pm) = plan_models.iter().find(|pm| {
+                pm.provider == p.name
+                    && (pm.canonical_id == target_canonical
+                        || pm.wire_model_id.eq_ignore_ascii_case(trimmed))
+            }) else {
+                continue;
+            };
+            let spec = format!("{}:{}", p.name, pm.wire_model_id);
+            if self.provider_is_ready(p, &probes) {
+                ready_match = Some(spec);
+                break;
+            }
+            if fallback_match.is_none() {
+                fallback_match = Some(spec);
+            }
+        }
+
+        ready_match
+            .or(fallback_match)
+            .ok_or_else(|| {
+                StoreError::Other(anyhow::anyhow!(
+                    "unknown canonical model '{trimmed}'; pass '<provider>:<model_id>' or run 'arity models'"
+                ))
+            })
     }
 
     // -------------------------------------------------------------------------
@@ -1212,18 +2237,146 @@ fn causal_chain_conn(conn: &Connection, head_entry_id: i64) -> Result<Vec<Entry>
     Ok(chain)
 }
 
+fn slugify_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "custom".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn unique_id(base: &str, existing: &HashSet<String>) -> String {
+    if !existing.contains(base) {
+        return base.to_string();
+    }
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn upsert_account_tx(tx: &Transaction<'_>, a: &AccountConfig) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO accounts (account_id, vendor, label, auth_kind, secret_slot, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(account_id) DO UPDATE SET
+             vendor = excluded.vendor,
+             label = excluded.label,
+             auth_kind = excluded.auth_kind,
+             secret_slot = excluded.secret_slot",
+        params![
+            a.account_id,
+            a.vendor,
+            a.label,
+            a.auth_kind.as_str(),
+            a.secret_slot,
+            now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_canonical_model_tx(tx: &Transaction<'_>, cm: &CanonicalModelRow) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO canonical_models (canonical_id, display_name, family, benchmark_rank)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(canonical_id) DO UPDATE SET
+             display_name = CASE
+                 WHEN canonical_models.benchmark_rank <= excluded.benchmark_rank THEN canonical_models.display_name
+                 ELSE excluded.display_name
+             END,
+             family = CASE WHEN canonical_models.family = '' THEN excluded.family ELSE canonical_models.family END,
+             benchmark_rank = MIN(canonical_models.benchmark_rank, excluded.benchmark_rank)",
+        params![cm.canonical_id, cm.display_name, cm.family, cm.benchmark_rank as i64],
+    )?;
+    Ok(())
+}
+
+fn sync_configured_plan_models_tx(
+    tx: &Transaction<'_>,
+    provider: &str,
+    models: &[String],
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM plan_models WHERE provider = ?1 AND source = 'configured'",
+        params![provider],
+    )?;
+    let mut seen = HashSet::new();
+    for raw in models {
+        let m = raw.trim();
+        if m.is_empty() || !seen.insert(m.to_string()) {
+            continue;
+        }
+        let cm = catalog::canonicalize_wire_model(m);
+        upsert_canonical_model_tx(tx, &cm)?;
+        tx.execute(
+            "INSERT INTO plan_models (provider, wire_model_id, canonical_id, source, discovered_ms)
+             VALUES (?1, ?2, ?3, 'configured', NULL)
+             ON CONFLICT(provider, wire_model_id) DO UPDATE SET
+                 canonical_id = excluded.canonical_id",
+            params![provider, m, cm.canonical_id],
+        )?;
+    }
+    Ok(())
+}
+
 fn upsert_provider_tx(tx: &Transaction<'_>, p: &ProviderConfig) -> Result<(), StoreError> {
     let models_json = serde_json::to_string(&p.models).map_err(|e| StoreError::Other(e.into()))?;
+    let plan_label = if p.plan_label.trim().is_empty() {
+        p.name.as_str()
+    } else {
+        p.plan_label.as_str()
+    };
     tx.execute(
-        "INSERT INTO providers (name, url, wire, needs_key, key_name, session_header, models)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO providers (name, url, wire, needs_key, key_name, session_header, models, account_id, plan_label, enabled, priority, cost_tier)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(name) DO UPDATE SET
              url = excluded.url, wire = excluded.wire, needs_key = excluded.needs_key,
              key_name = excluded.key_name, session_header = excluded.session_header,
-             models = excluded.models",
-        params![p.name, p.url, p.wire.as_str(), i64::from(p.needs_key), p.key_name, p.session_header, models_json],
+             models = excluded.models, account_id = excluded.account_id,
+             plan_label = excluded.plan_label, enabled = excluded.enabled,
+             priority = excluded.priority, cost_tier = excluded.cost_tier",
+        params![
+            p.name,
+            p.url,
+            p.wire.as_str(),
+            i64::from(p.needs_key),
+            p.key_name,
+            p.session_header,
+            models_json,
+            p.account_id,
+            plan_label,
+            i64::from(p.enabled),
+            p.priority,
+            p.cost_tier.as_str(),
+        ],
     )?;
+    sync_configured_plan_models_tx(tx, &p.name, &p.models)?;
     Ok(())
+}
+
+fn delete_provider_tx(tx: &Transaction<'_>, name: &str) -> Result<bool, StoreError> {
+    tx.execute("DELETE FROM plan_models WHERE provider = ?1", params![name])?;
+    tx.execute("DELETE FROM plan_probes WHERE provider = ?1", params![name])?;
+    tx.execute("DELETE FROM rate_limits WHERE provider = ?1", params![name])?;
+    let rows = tx.execute("DELETE FROM providers WHERE name = ?1", params![name])?;
+    Ok(rows > 0)
 }
 
 fn json_opt_str(body: &Value, key: &str) -> Option<String> {
@@ -1284,9 +2437,26 @@ fn row_to_delivery(r: &Row<'_>) -> rusqlite::Result<DeliveryRow> {
     })
 }
 
+fn row_to_account(r: &Row<'_>) -> rusqlite::Result<AccountConfig> {
+    let auth_kind =
+        AuthKind::parse(&r.get::<_, String>(3)?).map_err(|e| sql_conv_err(3, e.into()))?;
+    Ok(AccountConfig {
+        account_id: r.get(0)?,
+        vendor: r.get(1)?,
+        label: r.get(2)?,
+        auth_kind,
+        secret_slot: r.get(4)?,
+    })
+}
+
 fn row_to_provider(r: &Row<'_>) -> rusqlite::Result<ProviderConfig> {
     let wire = WireCodec::parse(&r.get::<_, String>(2)?).map_err(|e| sql_conv_err(2, e.into()))?;
-    let models = serde_json::from_str(&r.get::<_, String>(6)?).map_err(|e| sql_conv_err(6, Box::new(e)))?;
+    let models =
+        serde_json::from_str(&r.get::<_, String>(6)?).map_err(|e| sql_conv_err(6, Box::new(e)))?;
+    let cost_tier =
+        CostTier::parse(&r.get::<_, String>(11)?).map_err(|e| sql_conv_err(11, e.into()))?;
+    let auth_kind =
+        AuthKind::parse(&r.get::<_, String>(12)?).map_err(|e| sql_conv_err(12, e.into()))?;
     Ok(ProviderConfig {
         name: r.get(0)?,
         url: r.get(1)?,
@@ -1295,6 +2465,40 @@ fn row_to_provider(r: &Row<'_>) -> rusqlite::Result<ProviderConfig> {
         key_name: r.get(4)?,
         session_header: r.get(5)?,
         models,
+        account_id: r.get(7)?,
+        plan_label: r.get(8)?,
+        enabled: r.get::<_, i64>(9)? != 0,
+        priority: r.get(10)?,
+        cost_tier,
+        auth_kind,
+    })
+}
+
+fn row_to_plan_probe(r: &Row<'_>) -> rusqlite::Result<PlanProbe> {
+    Ok(PlanProbe {
+        provider: r.get(0)?,
+        reachable: r.get::<_, i64>(1)? != 0,
+        last_checked_ms: r.get(2)?,
+        last_error: r.get(3)?,
+    })
+}
+
+fn row_to_canonical_model(r: &Row<'_>) -> rusqlite::Result<CanonicalModelRow> {
+    Ok(CanonicalModelRow {
+        canonical_id: r.get(0)?,
+        display_name: r.get(1)?,
+        family: r.get(2)?,
+        benchmark_rank: r.get::<_, i64>(3)?.max(0) as u32,
+    })
+}
+
+fn row_to_plan_model(r: &Row<'_>) -> rusqlite::Result<PlanModelRow> {
+    Ok(PlanModelRow {
+        provider: r.get(0)?,
+        wire_model_id: r.get(1)?,
+        canonical_id: r.get(2)?,
+        source: r.get(3)?,
+        discovered_ms: r.get(4)?,
     })
 }
 
@@ -1332,7 +2536,8 @@ mod tests {
     #[test]
     fn seeds_builtin_providers_and_upserts_rate_limits() {
         let (dir, mut store) = temp_store();
-        assert_eq!(store.list_providers().unwrap().len(), 7);
+        assert_eq!(store.list_providers().unwrap().len(), 10);
+        assert_eq!(store.list_accounts().unwrap().len(), 7);
         assert!(Store::pid_is_alive(std::process::id() as i64));
         assert!(!Store::pid_is_alive(0));
         assert!(!Store::pid_is_alive(-1));
@@ -1560,6 +2765,181 @@ mod tests {
         store.rebuild_projections().unwrap();
         assert_eq!(threads_before, store.list_threads().unwrap());
         assert_eq!(deliveries_before, all_deliveries(&store));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_v0_0_1_database_additively_and_preserves_replay_check() {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("arity-migrate-v001-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create an authentic 0.0.1 schema with only the 7-column providers table and historical entries.
+        let db_path = dir.join(DB_FILENAME);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL,
+                    parent_id INTEGER,
+                    epoch INTEGER NOT NULL DEFAULT 0,
+                    kind TEXT NOT NULL,
+                    request_id TEXT UNIQUE,
+                    actor TEXT NOT NULL,
+                    tree_sha TEXT,
+                    body TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL
+                );
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    epoch INTEGER NOT NULL DEFAULT 0,
+                    head_entry_id INTEGER,
+                    model TEXT NOT NULL,
+                    source_dir TEXT,
+                    base_commit TEXT,
+                    base_tree_sha TEXT,
+                    last_tree_sha TEXT,
+                    status TEXT NOT NULL,
+                    stop_requested INTEGER NOT NULL DEFAULT 0,
+                    updated_ms INTEGER NOT NULL
+                );
+                CREATE TABLE deliveries (
+                    entry_id INTEGER PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    model_override TEXT,
+                    state TEXT NOT NULL,
+                    accepted_by INTEGER,
+                    created_ms INTEGER NOT NULL
+                );
+                CREATE TABLE runner_leases (
+                    thread_id TEXT PRIMARY KEY,
+                    epoch INTEGER NOT NULL,
+                    owner_pid INTEGER NOT NULL,
+                    lease_until_ms INTEGER NOT NULL,
+                    partial_text TEXT NOT NULL DEFAULT '',
+                    active_pgid INTEGER
+                );
+                CREATE TABLE providers (
+                    name TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    wire TEXT NOT NULL,
+                    needs_key INTEGER NOT NULL,
+                    key_name TEXT NOT NULL,
+                    session_header TEXT,
+                    models TEXT NOT NULL
+                );
+                CREATE TABLE rate_limits (
+                    provider TEXT NOT NULL,
+                    limit_name TEXT NOT NULL,
+                    limit_val INTEGER NOT NULL,
+                    remaining INTEGER NOT NULL,
+                    reset_secs INTEGER,
+                    observed_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, limit_name)
+                );",
+            )
+            .unwrap();
+
+            // Seed original 7 providers + one custom provider and user-edited models on openai.
+            for (name, url, wire, needs_key, key_name, sess, models) in [
+                ("mlx", "http://127.0.0.1:8080/v1", "chat_completions", 0, "mlx", None, r#"["mlx-community/Qwen3.5-4B-MLX-4bit"]"#),
+                ("openai", "https://api.openai.com/v1", "responses", 1, "openai", None, r#"["gpt-4.1","custom-oai-model"]"#),
+                ("openai-chat", "https://api.openai.com/v1", "chat_completions", 1, "openai", None, r#"["gpt-4.1"]"#),
+                ("codex", "https://api.openai.com/v1", "responses", 0, "codex", None, r#"["gpt-6.1-terra"]"#),
+                ("nous", "https://inference-api.nousresearch.com/v1", "chat_completions", 1, "nous", None, r#"["Hermes-4-70B"]"#),
+                ("opencode", "https://opencode.ai/inference/openai/v1", "chat_completions", 1, "opencode", None, r#"[]"#),
+                ("opencode-go", "https://opencode.ai/inference/go/openai/v1", "chat_completions", 1, "opencode", Some("x-opencode-session"), r#"[]"#),
+                ("my-custom", "https://example.invalid/v1", "chat_completions", 1, "mykey", None, r#"["my-model"]"#),
+            ] {
+                conn.execute(
+                    "INSERT INTO providers (name, url, wire, needs_key, key_name, session_header, models)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![name, url, wire, needs_key, key_name, sess, models],
+                )
+                .unwrap();
+            }
+
+            let today_ts = now_ms();
+            let yesterday_ts = today_ts - catalog::MS_PER_DAY - 5_000;
+            conn.execute(
+                "INSERT INTO entries (id, thread_id, parent_id, epoch, kind, request_id, actor, tree_sha, body, created_ms)
+                 VALUES (1, 'legacy-1', NULL, 0, 'thread.created', 'req-legacy-1', 'user', NULL, ?1, ?2)",
+                params![json!({"model": "openai:gpt-4.1", "system": "sys"}).to_string(), yesterday_ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO entries (id, thread_id, parent_id, epoch, kind, request_id, actor, tree_sha, body, created_ms)
+                 VALUES (2, 'legacy-1', 1, 1, 'turn.claimed', NULL, 'runner', NULL, ?1, ?2)",
+                params![json!({"owner_pid": 1}).to_string(), yesterday_ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO entries (id, thread_id, parent_id, epoch, kind, request_id, actor, tree_sha, body, created_ms)
+                 VALUES (3, 'legacy-1', 2, 1, 'model.completed', NULL, 'runner', NULL, ?1, ?2)",
+                params![json!({"model": "openai:gpt-4.1", "text": "old", "tool_calls": [], "usage": {"input": 900, "cached": 0, "output": 100, "total": 1000}}).to_string(), yesterday_ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO entries (id, thread_id, parent_id, epoch, kind, request_id, actor, tree_sha, body, created_ms)
+                 VALUES (4, 'legacy-1', 3, 1, 'model.completed', NULL, 'runner', NULL, ?1, ?2)",
+                params![json!({"model": "openai:gpt-4.1", "text": "today", "tool_calls": [], "usage": {"input": 120, "cached": 20, "output": 30, "total": 150}}).to_string(), today_ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO entries (id, thread_id, parent_id, epoch, kind, request_id, actor, tree_sha, body, created_ms)
+                 VALUES (5, 'legacy-1', 4, 1, 'turn.finished', NULL, 'runner', NULL, ?1, ?2)",
+                params![json!({"status": "idle", "reason": "completed"}).to_string(), today_ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, epoch, head_entry_id, model, source_dir, base_commit, base_tree_sha, last_tree_sha, status, stop_requested, updated_ms)
+                 VALUES ('legacy-1', 1, 4, 'openai:gpt-4.1', NULL, NULL, NULL, NULL, 'idle', 0, ?1)",
+                params![today_ts],
+            ).unwrap();
+        }
+
+        // Open with 0.0.2 Store::open -> migrates cleanly!
+        let mut store = Store::open(&dir).unwrap();
+        let providers = store.list_providers().unwrap();
+        assert_eq!(providers.len(), 11); // 10 builtins + my-custom
+
+        // User-customized openai models preserved, grouped under openai-api.
+        let openai = store.get_provider("openai").unwrap().unwrap();
+        assert_eq!(openai.account_id, "openai-api");
+        assert!(openai.models.contains(&"custom-oai-model".to_string()));
+
+        // New builtin plans added: nous-free, anthropic, google.
+        let nous_free = store.get_provider("nous-free").unwrap().unwrap();
+        assert_eq!(nous_free.account_id, "nous");
+        assert_eq!(nous_free.cost_tier, CostTier::Free);
+        assert!(store.get_provider("anthropic").unwrap().is_some());
+        assert!(store.get_provider("google").unwrap().is_some());
+
+        // Custom 0.0.1 provider migrated to its own account.
+        let custom = store.get_provider("my-custom").unwrap().unwrap();
+        assert_eq!(custom.account_id, "custom-mykey");
+
+        // Deleting a builtin plan persists across Store::open (not resurrected).
+        assert!(store.delete_provider("google").unwrap());
+        drop(store);
+        let mut store = Store::open(&dir).unwrap();
+        assert!(store.get_provider("google").unwrap().is_none());
+
+        // Daily UTC token usage only includes today's entry (150 tok), not yesterday's (1000 tok).
+        let daily = store.list_daily_usage(now_ms()).unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].provider, "openai");
+        assert_eq!(daily[0].input_tokens, 120);
+        assert_eq!(daily[0].cached_tokens, 20);
+        assert_eq!(daily[0].output_tokens, 30);
+        assert_eq!(daily[0].total_tokens, 150);
+        assert_eq!(daily[0].turns, 1);
+
+        // Historical replay-check over 0.0.1 entries passes deterministically.
+        let before = store.list_threads().unwrap();
+        store.rebuild_projections().unwrap();
+        assert_eq!(before, store.list_threads().unwrap());
 
         let _ = std::fs::remove_dir_all(dir);
     }

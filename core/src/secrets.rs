@@ -154,12 +154,69 @@ pub mod codex_auth {
     const NOT_SIGNED_IN: &str =
         "not signed in to ChatGPT; run `arity login` or use Sign in with ChatGPT";
 
-    fn auth_path(data_dir: &Path) -> PathBuf {
-        data_dir.join(AUTH_FILE)
+    fn is_default_slot(slot: &str) -> bool {
+        let s = slot.trim().to_ascii_lowercase();
+        s.is_empty() || s == "codex" || s == "default"
     }
 
-    fn lock_path(data_dir: &Path) -> PathBuf {
-        data_dir.join(LOCK_FILE)
+    /// Canonical lowercase key identifying a Codex OAuth slot (case-insensitive for macOS APFS).
+    pub fn canonical_slot_key(slot: &str) -> String {
+        let s = slot.trim().to_ascii_lowercase();
+        if s.is_empty() || s == "codex" || s == "default" {
+            "codex".to_string()
+        } else {
+            s
+        }
+    }
+
+    fn validate_slot(slot: &str) -> Result<String> {
+        let s = slot.trim();
+        if is_default_slot(s) {
+            return Ok(String::new());
+        }
+        ensure!(
+            s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid codex auth slot '{s}'; use letters, digits, '-' or '_'"
+        );
+        Ok(s.to_ascii_lowercase())
+    }
+
+    fn acquire_slot_lock(data_dir: &Path, slot: &str) -> Result<std::fs::File> {
+        if let Some(parent) = data_dir.parent() {
+            let _ = parent;
+        }
+        std::fs::create_dir_all(data_dir)?;
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_opts.mode(0o600);
+        }
+        let lock_path = lock_path_for_slot(data_dir, slot)?;
+        let lock = lock_opts.open(lock_path)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    pub fn auth_path_for_slot(data_dir: &Path, slot: &str) -> Result<PathBuf> {
+        let clean = validate_slot(slot)?;
+        if clean.is_empty() {
+            Ok(data_dir.join(AUTH_FILE))
+        } else {
+            Ok(data_dir.join(format!("codex-auth-{clean}.json")))
+        }
+    }
+
+    fn lock_path_for_slot(data_dir: &Path, slot: &str) -> Result<PathBuf> {
+        let clean = validate_slot(slot)?;
+        if clean.is_empty() {
+            Ok(data_dir.join(LOCK_FILE))
+        } else {
+            Ok(data_dir.join(format!("codex-auth-{clean}.lock")))
+        }
     }
 
     fn now_secs() -> u64 {
@@ -169,37 +226,57 @@ pub mod codex_auth {
             .as_secs()
     }
 
-    fn read_auth(data_dir: &Path) -> Value {
-        std::fs::read_to_string(auth_path(data_dir))
+    fn read_auth_slot(data_dir: &Path, slot: &str) -> Value {
+        let Ok(path) = auth_path_for_slot(data_dir, slot) else {
+            return json!({});
+        };
+        std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}))
     }
 
-    fn write_auth(data_dir: &Path, v: &Value) -> Result<()> {
+    fn write_auth_slot(data_dir: &Path, slot: &str, v: &Value) -> Result<()> {
+        let path = auth_path_for_slot(data_dir, slot)?;
         let payload = serde_json::to_string_pretty(v)?;
-        write_private_atomic(&auth_path(data_dir), payload.as_bytes())
+        write_private_atomic(&path, payload.as_bytes())
     }
 
-    /// Whether the user is signed in with a dynamic agent client id and refresh token.
+    /// Whether the default slot is signed in with a dynamic agent client id and refresh token.
     pub fn signed_in(data_dir: &Path) -> bool {
-        let saved = read_auth(data_dir);
+        signed_in_slot(data_dir, "codex")
+    }
+
+    /// Whether the given Codex OAuth slot is signed in.
+    pub fn signed_in_slot(data_dir: &Path, slot: &str) -> bool {
+        let saved = read_auth_slot(data_dir, slot);
         saved["client_id"].is_string() && saved["refresh_token"].is_string()
     }
 
-    /// The signed-in account's email/label, if signed in.
+    /// The signed-in account's email/label for the default slot, if signed in.
     pub fn account(data_dir: &Path) -> Option<String> {
-        signed_in(data_dir).then(|| {
-            read_auth(data_dir)["email"]
+        account_slot(data_dir, "codex")
+    }
+
+    /// The signed-in account's email/label for a given slot, if signed in.
+    pub fn account_slot(data_dir: &Path, slot: &str) -> Option<String> {
+        signed_in_slot(data_dir, slot).then(|| {
+            read_auth_slot(data_dir, slot)["email"]
                 .as_str()
                 .unwrap_or("signed in")
                 .to_string()
         })
     }
 
-    /// Opens the browser and waits for the ChatGPT SIWC PKCE sign-in. Returns the account label.
+    /// Opens the browser and waits for the ChatGPT SIWC PKCE sign-in on the default slot.
     pub fn login(data_dir: &Path) -> Result<String> {
-        let mut saved = read_auth(data_dir);
+        login_slot(data_dir, "codex")
+    }
+
+    /// Opens the browser and waits for the ChatGPT SIWC PKCE sign-in on a specific slot.
+    pub fn login_slot(data_dir: &Path, slot: &str) -> Result<String> {
+        let _ = validate_slot(slot)?;
+        let mut saved = read_auth_slot(data_dir, slot);
         if !saved["client_id"].is_string() {
             // Discard tokens from older non-SIWC clients.
             saved = json!({});
@@ -215,7 +292,7 @@ pub mod codex_auth {
                 &hex[17..20],
                 &hex[20..]
             ));
-            write_auth(data_dir, &saved)?;
+            write_auth_slot(data_dir, slot, &saved)?;
         }
 
         let client = saved["client_id"].as_str().map(String::from);
@@ -310,22 +387,46 @@ pub mod codex_auth {
             .to_string();
         saved["client_id"] = json!(issued);
         saved["email"] = json!(who);
-        save(data_dir, saved, &tokens)?;
+        save_slot(data_dir, slot, saved, &tokens)?;
         Ok(who)
     }
 
-    /// Forget tokens while preserving `client_id` and `host_id` so re-signing-in reuses registration.
+    /// Forget tokens on the default slot while preserving `client_id` and `host_id`.
     pub fn logout(data_dir: &Path) -> Result<()> {
-        if !auth_path(data_dir).exists() {
+        logout_slot(data_dir, "codex")
+    }
+
+    /// Forget tokens on a specific slot while preserving `client_id` and `host_id`,
+    /// synchronized with the slot's refresh lock.
+    pub fn logout_slot(data_dir: &Path, slot: &str) -> Result<()> {
+        let path = auth_path_for_slot(data_dir, slot)?;
+        if !path.exists() {
             return Ok(());
         }
-        let mut saved = read_auth(data_dir);
+        let _lock = acquire_slot_lock(data_dir, slot)?;
+        let mut saved = read_auth_slot(data_dir, slot);
         if let Some(o) = saved.as_object_mut() {
             for k in ["access_token", "refresh_token", "expires_at", "email"] {
                 o.remove(k);
             }
         }
-        write_auth(data_dir, &saved)
+        write_auth_slot(data_dir, slot, &saved)
+    }
+
+    /// Remove a non-default slot's auth file cleanly under its refresh lock.
+    pub fn remove_slot(data_dir: &Path, slot: &str) -> Result<()> {
+        if is_default_slot(slot) {
+            return logout_slot(data_dir, slot);
+        }
+        let auth = auth_path_for_slot(data_dir, slot)?;
+        if !auth.exists() {
+            return Ok(());
+        }
+        let _lock = acquire_slot_lock(data_dir, slot)?;
+        if auth.exists() {
+            std::fs::remove_file(&auth)?;
+        }
+        Ok(())
     }
 
     /// Cancel an in-progress local OAuth callback listener.
@@ -335,10 +436,16 @@ pub mod codex_auth {
         }
     }
 
-    /// Return `(access_token, account_id)`, refreshing under an exclusive lock on `codex-auth.lock`
-    /// if the token expires within 60 seconds.
+    /// Return `(access_token, account_id)` for the default slot.
     pub fn access(data_dir: &Path) -> Result<(String, String)> {
-        if !auth_path(data_dir).exists() {
+        access_slot(data_dir, "codex")
+    }
+
+    /// Return `(access_token, account_id)` for a specific slot, refreshing under an exclusive
+    /// lock on its `codex-auth*.lock` file if the token expires within 60 seconds.
+    pub fn access_slot(data_dir: &Path, slot: &str) -> Result<(String, String)> {
+        let auth_path = auth_path_for_slot(data_dir, slot)?;
+        if !auth_path.exists() {
             bail!("{NOT_SIGNED_IN}");
         }
         let mut lock_opts = std::fs::OpenOptions::new();
@@ -348,10 +455,11 @@ pub mod codex_auth {
             use std::os::unix::fs::OpenOptionsExt;
             lock_opts.mode(0o600);
         }
-        let lock = lock_opts.open(lock_path(data_dir)).context(NOT_SIGNED_IN)?;
+        let lock_path = lock_path_for_slot(data_dir, slot)?;
+        let lock = lock_opts.open(lock_path).context(NOT_SIGNED_IN)?;
         lock.lock()?;
 
-        let saved = read_auth(data_dir);
+        let saved = read_auth_slot(data_dir, slot);
         let client = saved["client_id"]
             .as_str()
             .ok_or_else(|| anyhow!("{NOT_SIGNED_IN}"))?
@@ -369,7 +477,7 @@ pub mod codex_auth {
                 ("resource", RESOURCE.into()),
             ])
             .context("ChatGPT sign-in expired; sign in again")?;
-            save(data_dir, saved, &fresh)?
+            save_slot(data_dir, slot, saved, &fresh)?
         } else {
             saved
         };
@@ -388,7 +496,7 @@ pub mod codex_auth {
         Ok((token, account))
     }
 
-    fn save(data_dir: &Path, mut saved: Value, tokens: &Value) -> Result<Value> {
+    fn save_slot(data_dir: &Path, slot: &str, mut saved: Value, tokens: &Value) -> Result<Value> {
         ensure!(
             tokens["access_token"].is_string(),
             "token endpoint response missing access_token"
@@ -398,7 +506,7 @@ pub mod codex_auth {
             saved["refresh_token"] = tokens["refresh_token"].clone();
         }
         saved["expires_at"] = json!(now_secs() + tokens["expires_in"].as_u64().unwrap_or(3600));
-        write_auth(data_dir, &saved)?;
+        write_auth_slot(data_dir, slot, &saved)?;
         Ok(saved)
     }
 
@@ -711,8 +819,43 @@ mod tests {
         assert_eq!(tok, jwt);
         assert_eq!(acc, "acct_12345");
 
-        // Logout clears tokens while keeping client_id and host_id.
+        // Second isolated slot writes codex-auth-work.json with 0600 permissions and independent account.
+        let work_path = codex_auth::auth_path_for_slot(&dir, "work")?;
+        assert_eq!(work_path, dir.join("codex-auth-work.json"));
+        assert!(!codex_auth::signed_in_slot(&dir, "work"));
+        let work_claims = B64.encode(
+            serde_json::json!({
+                "https://api.openai.com/auth": { "chatgpt_account_id": "acct_work_99" }
+            })
+            .to_string(),
+        );
+        let work_jwt = format!("hdr.{work_claims}.sig");
+        write_private_atomic(
+            &work_path,
+            serde_json::json!({
+                "client_id": "oaiapp_work",
+                "host_id": "urn:uuid:work-host",
+                "email": "work@company.com",
+                "access_token": work_jwt,
+                "refresh_token": "rt_work",
+                "expires_at": future
+            })
+            .to_string()
+            .as_bytes(),
+        )?;
+        assert!(codex_auth::signed_in_slot(&dir, "work"));
+        assert_eq!(codex_auth::account_slot(&dir, "work").as_deref(), Some("work@company.com"));
+        let (wtok, wacc) = codex_auth::access_slot(&dir, "work")?;
+        assert_eq!(wtok, work_jwt);
+        assert_eq!(wacc, "acct_work_99");
+        // Reject path traversal in slot names.
+        assert!(codex_auth::auth_path_for_slot(&dir, "../escape").is_err());
+
+        // Logout clears default slot tokens without touching work slot.
         codex_auth::logout(&dir)?;
+        assert!(codex_auth::signed_in_slot(&dir, "work"));
+        codex_auth::remove_slot(&dir, "work")?;
+        assert!(!codex_auth::signed_in_slot(&dir, "work"));
         assert!(!codex_auth::signed_in(&dir));
         let remaining: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("codex-auth.json"))?)?;

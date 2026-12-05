@@ -11,12 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::collections::HashMap;
+
+use arity_core::catalog;
 use arity_core::codec::ModelClient;
+use arity_core::ffi::ArityClient;
 use arity_core::runner::{self, DEFAULT_SYSTEM_PROMPT};
 use arity_core::secrets;
 use arity_core::store::{LeaseRow, Store};
 use arity_core::types::{
-    DeliveryMode, Entry, EntryKind, ProviderConfig, ThreadRow, ThreadStatus, WireCodec, now_ms,
+    AuthKind, CostTier, DeliveryMode, Entry, EntryKind, ProviderConfig, ThreadRow, ThreadStatus,
+    WireCodec, now_ms,
 };
 use arity_core::workspace;
 use serde_json::{Value, json};
@@ -28,25 +33,34 @@ Usage:
   arity [--data-dir <path>] <command> [options]
 
 Commands:
-  create <thread> --model <spec> [--dir <path>] [--system <text>] [--req-id <id>] [--json]
-  chat <thread> [--model <spec>] [--dir <path>] [--system <text>] [--mode steer|after_turn|inbox] [--req-id <id>] [--no-spawn] [--no-wait] <text...>
-  steer <thread> [--model <spec>] [--req-id <id>] [--no-spawn] [--json] <text...>
+  create <thread> --model <spec|canonical> [--via <plan>] [--dir <path>] [--system <text>] [--req-id <id>] [--json]
+  chat <thread> [--model <spec|canonical>] [--via <plan>] [--dir <path>] [--system <text>] [--mode steer|after_turn|inbox] [--req-id <id>] [--no-spawn] [--no-wait] <text...>
+  steer <thread> [--model <spec|canonical>] [--via <plan>] [--req-id <id>] [--no-spawn] [--json] <text...>
   stop <thread> [--req-id <id>] [--json]
-  fork <from_entry_id> <new_thread> [--model <spec>] [--req-id <id>] [--json]
+  fork <from_entry_id> <new_thread> [--model <spec|canonical>] [--via <plan>] [--req-id <id>] [--json]
   worker --thread <thread> [--once]
   log <thread> [--causal] [--json]
   status [<thread>] [--json]
   diff <thread> [--json]
   apply <thread> [--req-id <id>] [--json]
   replay-check [--json]
-  providers [--json]
-  provider set <name> <url> --wire chat_completions|responses [--needs-key] [--key-name <k>] [--session-header <h>] [--models <m1,m2>] [--json]
+  accounts [--json]
+  account add <label> --vendor <v> --auth api_key|codex_oauth|none [--slot <s>] [--plan <p>] [--plan-label <l>] [--url <u>] [--wire <w>] [--tier <t>] [--models <m1,m2>] [--json]
+  account rename <account_id> <new_label>
+  account rm <account_id> [--json]
+  models [--json]
+  providers [--refresh] [--json]
+  provider set <name> <url> --wire chat_completions|responses|anthropic_messages|google_gemini [--account <id>] [--plan-label <l>] [--needs-key] [--key-name <k>] [--session-header <h>] [--models <m1,m2>] [--enabled true|false] [--priority <n>] [--tier local|free|promo|subscription|metered] [--json]
+  provider rm <name> [--json]
+  provider enable <name>
+  provider disable <name>
+  provider order <plan1> <plan2> ... [--json]
   limits [<provider>] [--json]
   key set <name> [<key>]
   key rm <name>
-  login
-  logout
-  whoami";
+  login [--account <id|slot>]
+  logout [--account <id|slot>]
+  whoami [--account <id|slot>]";
 
 fn main() {
     if let Err(err) = run() {
@@ -111,6 +125,9 @@ fn run() -> Result<()> {
                 | "diff"
                 | "apply"
                 | "replay-check"
+                | "accounts"
+                | "account"
+                | "models"
                 | "providers"
                 | "provider"
                 | "limits"
@@ -134,27 +151,16 @@ fn run() -> Result<()> {
         "diff" => cmd_diff(&data_dir, rest),
         "apply" => cmd_apply(&data_dir, rest),
         "replay-check" => cmd_replay_check(&data_dir, rest),
+        "accounts" => cmd_accounts(&data_dir, rest),
+        "account" => cmd_account(&data_dir, rest),
+        "models" => cmd_models(&data_dir, rest),
         "providers" => cmd_providers(&data_dir, rest),
         "provider" => cmd_provider(&data_dir, rest),
         "limits" => cmd_limits(&data_dir, rest),
         "key" => cmd_key(&data_dir, rest),
-        "login" => {
-            let who = secrets::codex_auth::login(&data_dir)?;
-            println!("signed in as {who}");
-            Ok(())
-        }
-        "logout" => {
-            secrets::codex_auth::logout(&data_dir)?;
-            println!("signed out");
-            Ok(())
-        }
-        "whoami" => {
-            match secrets::codex_auth::account(&data_dir) {
-                Some(who) => println!("{who}"),
-                None => println!("not signed in"),
-            }
-            Ok(())
-        }
+        "login" => cmd_login(&data_dir, rest),
+        "logout" => cmd_logout(&data_dir, rest),
+        "whoami" => cmd_whoami(&data_dir, rest),
         other => bail!("unknown command '{other}'\n\n{USAGE}"),
     }
 }
@@ -267,6 +273,7 @@ fn read_text_or_stdin(parts: &[String]) -> Result<String> {
 fn cmd_create(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut thread_id: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut via: Option<String> = None;
     let mut dir: Option<String> = None;
     let mut system: Option<String> = None;
     let mut req_id: Option<String> = None;
@@ -276,6 +283,7 @@ fn cmd_create(data_dir: &Path, args: &[String]) -> Result<()> {
     while i < args.len() {
         match flag_name(&args[i]) {
             "--model" => model = Some(take_flag_value(args, &mut i, "--model")?),
+            "--via" => via = Some(take_flag_value(args, &mut i, "--via")?),
             "--dir" => dir = Some(take_flag_value(args, &mut i, "--dir")?),
             "--system" => system = Some(take_flag_value(args, &mut i, "--system")?),
             "--req-id" => req_id = Some(take_flag_value(args, &mut i, "--req-id")?),
@@ -293,11 +301,27 @@ fn cmd_create(data_dir: &Path, args: &[String]) -> Result<()> {
     }
 
     let thread_id = thread_id.ok_or_else(|| anyhow!("create requires <thread>"))?;
-    let model = model.ok_or_else(|| anyhow!("create requires --model <provider>:<model>"))?;
+    let raw_model = model.ok_or_else(|| anyhow!("create requires --model <provider>:<model> or canonical id"))?;
     let system = system.unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     let req_id = req_id.unwrap_or_else(random_req_id);
 
     let mut store = Store::open(data_dir)?;
+    if let Some(existing) = store.find_entry_by_request_id(&req_id)? {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&existing)?);
+        } else {
+            println!(
+                "created thread={} entry_id={} model={} base_tree_sha={} req_id={}",
+                existing.thread_id,
+                existing.id,
+                existing.body["model"].as_str().unwrap_or(&raw_model),
+                short_sha(existing.tree_sha.as_deref()),
+                existing.request_id.as_deref().unwrap_or(&req_id),
+            );
+        }
+        return Ok(());
+    }
+    let model = store.resolve_model_spec(&raw_model, via.as_deref())?;
     let already_exists = store.get_thread(&thread_id)?.is_some();
 
     let (source_dir, base_commit, base_tree_sha) = if !already_exists {
@@ -343,6 +367,7 @@ fn cmd_create(data_dir: &Path, args: &[String]) -> Result<()> {
 fn cmd_chat(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut thread_id: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut via: Option<String> = None;
     let mut dir: Option<String> = None;
     let mut system: Option<String> = None;
     let mut mode = DeliveryMode::Steer;
@@ -363,6 +388,11 @@ fn cmd_chat(data_dir: &Path, args: &[String]) -> Result<()> {
                 }
                 "--model" => {
                     model = Some(take_flag_value(args, &mut i, "--model")?);
+                    i += 1;
+                    continue;
+                }
+                "--via" => {
+                    via = Some(take_flag_value(args, &mut i, "--via")?);
                     i += 1;
                     continue;
                 }
@@ -414,8 +444,23 @@ fn cmd_chat(data_dir: &Path, args: &[String]) -> Result<()> {
     let req_id = req_id.unwrap_or_else(random_req_id);
 
     let mut store = Store::open(data_dir)?;
-    let created_now = if store.get_thread(&thread_id)?.is_none() {
-        let model_spec = model.as_deref().ok_or_else(|| {
+    let already_committed = store.find_entry_by_request_id(&req_id)?.is_some();
+    let existing_thread = store.get_thread(&thread_id)?;
+    let resolved_model = if already_committed {
+        None
+    } else if let Some(m) = model.as_deref() {
+        Some(store.resolve_model_spec(m, via.as_deref())?)
+    } else if let Some(vp) = via.as_deref() {
+        let base_model = existing_thread
+            .as_ref()
+            .map(|t| t.model.as_str())
+            .ok_or_else(|| anyhow!("--via requires --model when creating a new thread"))?;
+        Some(store.resolve_model_spec(base_model, Some(vp))?)
+    } else {
+        None
+    };
+    let created_now = if existing_thread.is_none() {
+        let model_spec = resolved_model.as_deref().ok_or_else(|| {
             anyhow!("thread '{thread_id}' does not exist; pass --model <provider>:<model> to create it")
         })?;
         let create_req_id = format!("{req_id}:create");
@@ -444,7 +489,7 @@ fn cmd_chat(data_dir: &Path, args: &[String]) -> Result<()> {
         false
     };
 
-    let model_override = if created_now { None } else { model.as_deref() };
+    let model_override = if created_now { None } else { resolved_model.as_deref() };
     let delivery = store.enqueue_delivery(&thread_id, mode, &text, model_override, &req_id)?;
 
     let should_spawn = !no_spawn && mode != DeliveryMode::Inbox;
@@ -633,6 +678,7 @@ fn flush_remaining_text(
 fn cmd_steer(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut thread_id: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut via: Option<String> = None;
     let mut req_id: Option<String> = None;
     let mut no_spawn = false;
     let mut as_json = false;
@@ -650,6 +696,11 @@ fn cmd_steer(data_dir: &Path, args: &[String]) -> Result<()> {
                 }
                 "--model" => {
                     model = Some(take_flag_value(args, &mut i, "--model")?);
+                    i += 1;
+                    continue;
+                }
+                "--via" => {
+                    via = Some(take_flag_value(args, &mut i, "--via")?);
                     i += 1;
                     continue;
                 }
@@ -685,11 +736,23 @@ fn cmd_steer(data_dir: &Path, args: &[String]) -> Result<()> {
     let req_id = req_id.unwrap_or_else(random_req_id);
 
     let mut store = Store::open(data_dir)?;
+    let resolved_model = if store.find_entry_by_request_id(&req_id)?.is_some() {
+        None
+    } else if let Some(m) = model.as_deref() {
+        Some(store.resolve_model_spec(m, via.as_deref())?)
+    } else if let Some(vp) = via.as_deref() {
+        let current = store
+            .get_thread(&thread_id)?
+            .ok_or_else(|| anyhow!("thread '{thread_id}' not found"))?;
+        Some(store.resolve_model_spec(&current.model, Some(vp))?)
+    } else {
+        None
+    };
     let entry = store.enqueue_delivery(
         &thread_id,
         DeliveryMode::Steer,
         &text,
-        model.as_deref(),
+        resolved_model.as_deref(),
         &req_id,
     )?;
 
@@ -755,6 +818,7 @@ fn cmd_fork(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut from_entry_id: Option<i64> = None;
     let mut new_thread: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut via: Option<String> = None;
     let mut req_id: Option<String> = None;
     let mut as_json = false;
 
@@ -762,6 +826,7 @@ fn cmd_fork(data_dir: &Path, args: &[String]) -> Result<()> {
     while i < args.len() {
         match flag_name(&args[i]) {
             "--model" => model = Some(take_flag_value(args, &mut i, "--model")?),
+            "--via" => via = Some(take_flag_value(args, &mut i, "--via")?),
             "--req-id" => req_id = Some(take_flag_value(args, &mut i, "--req-id")?),
             "--json" => as_json = true,
             other if other.starts_with('-') => bail!("unknown flag '{other}' for fork"),
@@ -788,7 +853,22 @@ fn cmd_fork(data_dir: &Path, args: &[String]) -> Result<()> {
     let req_id = req_id.unwrap_or_else(random_req_id);
 
     let mut store = Store::open(data_dir)?;
-    let entry = store.fork_thread(&new_thread, from_entry_id, model.as_deref(), &req_id)?;
+    let resolved_model = if store.find_entry_by_request_id(&req_id)?.is_some() {
+        None
+    } else if let Some(m) = model.as_deref() {
+        Some(store.resolve_model_spec(m, via.as_deref())?)
+    } else if let Some(vp) = via.as_deref() {
+        let src_entry = store
+            .get_entry(from_entry_id)?
+            .ok_or_else(|| anyhow!("entry {from_entry_id} not found"))?;
+        let src_thread = store
+            .get_thread(&src_entry.thread_id)?
+            .ok_or_else(|| anyhow!("source thread '{}' not found", src_entry.thread_id))?;
+        Some(store.resolve_model_spec(&src_thread.model, Some(vp))?)
+    } else {
+        None
+    };
+    let entry = store.fork_thread(&new_thread, from_entry_id, resolved_model.as_deref(), &req_id)?;
 
     if !lease_is_live(store.read_lease(&new_thread)?.as_ref())
         && let Some(thread) = store.get_thread(&new_thread)?
@@ -1319,28 +1399,406 @@ fn cmd_replay_check(data_dir: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn cmd_providers(data_dir: &Path, args: &[String]) -> Result<()> {
+fn cmd_accounts(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut as_json = false;
     for arg in args {
         match arg.as_str() {
             "--json" => as_json = true,
+            other => bail!("unknown argument '{other}' for accounts"),
+        }
+    }
+
+    let client = ArityClient::new(Some(data_dir.to_string_lossy().into_owned()), None)
+        .map_err(|e| anyhow!("{e}"))?;
+    let cards = client.list_accounts().map_err(|e| anyhow!("{e}"))?;
+
+    if as_json {
+        let json_cards: Vec<Value> = cards
+            .iter()
+            .map(|c| {
+                json!({
+                    "account_id": c.account_id,
+                    "vendor": c.vendor,
+                    "label": c.label,
+                    "auth_kind": c.auth_kind,
+                    "secret_slot": c.secret_slot,
+                    "auth_configured": c.auth_configured,
+                    "auth_identity": c.auth_identity,
+                    "ready": c.ready,
+                    "reachable": c.reachable,
+                    "reachable_model_count": c.reachable_model_count,
+                    "plans": c.plans.iter().map(|p| json!({
+                        "name": p.name,
+                        "plan_label": p.plan_label,
+                        "wire": p.wire,
+                        "wire_supported": p.wire_supported,
+                        "enabled": p.enabled,
+                        "priority": p.priority,
+                        "cost_tier": p.cost_tier,
+                        "ready": p.ready,
+                        "local": p.local,
+                        "reachable": p.reachable,
+                        "daily_usage": {
+                            "utc_date": p.daily_usage.utc_date,
+                            "input_tokens": p.daily_usage.input_tokens,
+                            "cached_tokens": p.daily_usage.cached_tokens,
+                            "output_tokens": p.daily_usage.output_tokens,
+                            "total_tokens": p.daily_usage.total_tokens,
+                            "turns": p.daily_usage.turns,
+                        },
+                        "quota_windows": p.quota_windows.iter().map(|q| json!({
+                            "limit_name": q.limit_name,
+                            "remaining": q.remaining,
+                            "limit_val": q.limit_val,
+                            "seconds_until_reset": q.seconds_until_reset,
+                            "refilled": q.refilled,
+                        })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json_cards)?);
+    } else {
+        for c in &cards {
+            let status = if c.ready {
+                "ready"
+            } else if c.auth_kind == "codex_oauth" && !c.auth_configured {
+                "signed-out"
+            } else if c.auth_kind == "api_key" && !c.auth_configured {
+                "key-needed"
+            } else if c.reachable == Some(false) {
+                "offline"
+            } else {
+                "not-ready"
+            };
+            let identity = c
+                .auth_identity
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            println!(
+                "{:<18} {:<20} auth={:<11} slot={:<14} status={:<10} models={}{}",
+                c.account_id,
+                c.label,
+                c.auth_kind,
+                c.secret_slot,
+                status,
+                c.reachable_model_count,
+                identity,
+            );
+            for p in &c.plans {
+                let pstatus = if !p.enabled {
+                    "disabled"
+                } else if !p.wire_supported {
+                    "0.0.4-wire"
+                } else if p.ready {
+                    "ready"
+                } else {
+                    "not-ready"
+                };
+                println!(
+                    "  - {:<14} [{:<12}] prio={:<3} wire={:<18} {:<10} today_utc={}tok",
+                    p.name,
+                    p.cost_tier,
+                    p.priority,
+                    p.wire,
+                    pstatus,
+                    p.daily_usage.total_tokens,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_account(data_dir: &Path, args: &[String]) -> Result<()> {
+    let Some((sub, rest)) = args.split_first() else {
+        bail!("usage: arity account add <label> --vendor <v> --auth api_key|codex_oauth|none [...] | arity account rm <account_id>");
+    };
+    let client = ArityClient::new(Some(data_dir.to_string_lossy().into_owned()), None)
+        .map_err(|e| anyhow!("{e}"))?;
+
+    match sub.as_str() {
+        "add" => {
+            let mut label: Option<String> = None;
+            let mut vendor = "custom".to_string();
+            let mut auth = "api_key".to_string();
+            let mut slot: Option<String> = None;
+            let mut plan_name: Option<String> = None;
+            let mut plan_label: Option<String> = None;
+            let mut url: Option<String> = None;
+            let mut wire: Option<String> = None;
+            let mut tier: Option<String> = None;
+            let mut models: Vec<String> = Vec::new();
+            let mut as_json = false;
+
+            let mut i = 0;
+            while i < rest.len() {
+                match flag_name(&rest[i]) {
+                    "--vendor" => vendor = take_flag_value(rest, &mut i, "--vendor")?,
+                    "--auth" => auth = take_flag_value(rest, &mut i, "--auth")?,
+                    "--slot" => slot = Some(take_flag_value(rest, &mut i, "--slot")?),
+                    "--plan" => plan_name = Some(take_flag_value(rest, &mut i, "--plan")?),
+                    "--plan-label" => plan_label = Some(take_flag_value(rest, &mut i, "--plan-label")?),
+                    "--url" => url = Some(take_flag_value(rest, &mut i, "--url")?),
+                    "--wire" => wire = Some(take_flag_value(rest, &mut i, "--wire")?),
+                    "--tier" => tier = Some(take_flag_value(rest, &mut i, "--tier")?),
+                    "--models" => {
+                        let raw = take_flag_value(rest, &mut i, "--models")?;
+                        models = raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                    }
+                    "--json" => as_json = true,
+                    other if other.starts_with('-') => bail!("unknown flag '{other}' for account add"),
+                    _ => {
+                        if label.is_none() {
+                            label = Some(rest[i].clone());
+                        } else {
+                            bail!("unexpected positional argument '{}'", rest[i]);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let label = label.ok_or_else(|| anyhow!("account add requires <label>"))?;
+            let card = client
+                .add_account_with_plan(
+                    vendor, label, auth, slot, plan_name, plan_label, url, wire, tier, models,
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "account_id": card.account_id,
+                        "vendor": card.vendor,
+                        "label": card.label,
+                        "auth_kind": card.auth_kind,
+                        "secret_slot": card.secret_slot,
+                        "plans": card.plans.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                    }))?
+                );
+            } else {
+                let plans: Vec<&str> = card.plans.iter().map(|p| p.name.as_str()).collect();
+                println!(
+                    "added account={} label='{}' auth={} slot={} plans=[{}]",
+                    card.account_id,
+                    card.label,
+                    card.auth_kind,
+                    card.secret_slot,
+                    plans.join(", "),
+                );
+            }
+            Ok(())
+        }
+        "rename" => {
+            let account_id = rest
+                .first()
+                .ok_or_else(|| anyhow!("account rename requires <account_id> <new_label>"))?;
+            let new_label = rest
+                .get(1..)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.join(" "))
+                .ok_or_else(|| anyhow!("account rename requires <account_id> <new_label>"))?;
+            client
+                .rename_account(account_id.clone(), new_label.clone())
+                .map_err(|e| anyhow!("{e}"))?;
+            println!("renamed account '{account_id}' to '{new_label}'");
+            Ok(())
+        }
+        "rm" => {
+            let mut account_id: Option<String> = None;
+            let mut as_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other if other.starts_with('-') => bail!("unknown flag '{other}' for account rm"),
+                    _ => {
+                        if account_id.is_none() {
+                            account_id = Some(arg.clone());
+                        } else {
+                            bail!("unexpected positional argument '{arg}'");
+                        }
+                    }
+                }
+            }
+            let account_id = account_id.ok_or_else(|| anyhow!("account rm requires <account_id>"))?;
+            client
+                .delete_account(account_id.clone())
+                .map_err(|e| anyhow!("{e}"))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "deleted": account_id }))?);
+            } else {
+                println!("removed account '{account_id}'");
+            }
+            Ok(())
+        }
+        other => bail!("unknown account subcommand '{other}'; expected 'add' or 'rm'"),
+    }
+}
+
+fn cmd_models(data_dir: &Path, args: &[String]) -> Result<()> {
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other => bail!("unknown argument '{other}' for models"),
+        }
+    }
+
+    let client = ArityClient::new(Some(data_dir.to_string_lossy().into_owned()), None)
+        .map_err(|e| anyhow!("{e}"))?;
+    let models = client.list_canonical_models().map_err(|e| anyhow!("{e}"))?;
+    if as_json {
+        let out: Vec<Value> = models
+            .iter()
+            .map(|m| {
+                json!({
+                    "canonical_id": m.canonical_id,
+                    "display_name": m.display_name,
+                    "family": m.family,
+                    "benchmark_rank": m.benchmark_rank,
+                    "default_spec": m.default_spec,
+                    "default_plan": m.default_plan,
+                    "ready": m.ready,
+                    "ready_route_count": m.ready_route_count,
+                    "routes": m.routes.iter().map(|r| json!({
+                        "spec": r.spec,
+                        "provider": r.provider,
+                        "account_label": r.account_label,
+                        "plan_label": r.plan_label,
+                        "priority": r.priority,
+                        "cost_tier": r.cost_tier,
+                        "ready": r.ready,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        for m in &models {
+            let routes: Vec<String> = m
+                .routes
+                .iter()
+                .map(|r| {
+                    if r.ready {
+                        format!("{}*", r.provider)
+                    } else {
+                        r.provider.clone()
+                    }
+                })
+                .collect();
+            println!(
+                "{:<22} rank={:<4} ready={:<5} default={:<32} routes=[{}]",
+                m.canonical_id,
+                m.benchmark_rank,
+                m.ready,
+                m.default_spec,
+                routes.join(", "),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_providers(data_dir: &Path, args: &[String]) -> Result<()> {
+    let mut as_json = false;
+    let mut refresh = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "--refresh" => refresh = true,
             other => bail!("unknown argument '{other}' for providers"),
         }
     }
 
+    if refresh {
+        let client = ArityClient::new(Some(data_dir.to_string_lossy().into_owned()), None)
+            .map_err(|e| anyhow!("{e}"))?;
+        let _ = client.refresh_local_models().map_err(|e| anyhow!("{e}"))?;
+    }
+
     let store = Store::open(data_dir)?;
+    let now = now_ms();
     let providers = store.list_providers()?;
+    let probes: HashMap<String, _> = store
+        .list_plan_probes()?
+        .into_iter()
+        .map(|p| (p.provider.clone(), p))
+        .collect();
+    let quotas = store.list_quota_windows(None, now)?;
+    let daily: HashMap<String, _> = store
+        .list_daily_usage(now)?
+        .into_iter()
+        .map(|d| (d.provider.clone(), d))
+        .collect();
+
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&providers)?);
+        let out: Vec<Value> = providers
+            .iter()
+            .map(|p| {
+                let ready = store.provider_is_ready(p, &probes);
+                let p_quotas: Vec<_> = quotas.iter().filter(|q| q.provider == p.name).collect();
+                let p_daily = daily.get(&p.name);
+                json!({
+                    "name": p.name,
+                    "account_id": p.account_id,
+                    "plan_label": p.plan_label,
+                    "url": p.url,
+                    "wire": p.wire.as_str(),
+                    "wire_supported": p.wire.is_supported(),
+                    "needs_key": p.needs_key,
+                    "key_name": p.key_name,
+                    "session_header": p.session_header,
+                    "models": p.models,
+                    "enabled": p.enabled,
+                    "priority": p.priority,
+                    "cost_tier": p.cost_tier.as_str(),
+                    "auth_kind": p.auth_kind.as_str(),
+                    "ready": ready,
+                    "quota_windows": p_quotas,
+                    "daily_usage": p_daily,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         for p in &providers {
+            let ready = store.provider_is_ready(p, &probes);
+            let today_tok = daily.get(&p.name).map_or(0, |d| d.total_tokens);
+            let quota_str: String = quotas
+                .iter()
+                .filter(|q| q.provider == p.name)
+                .map(|q| {
+                    if q.refilled {
+                        format!("{}:{}/{}(refilled)", q.limit_name, q.remaining, q.limit_val)
+                    } else if let Some(s) = q.seconds_until_reset {
+                        format!("{}:{}/{}(reset={}s)", q.limit_name, q.remaining, q.limit_val, s)
+                    } else {
+                        format!("{}:{}/{}", q.limit_name, q.remaining, q.limit_val)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             println!(
-                "{:<14} wire={:<16} needs_key={:<5} key={} url={}",
+                "{:<14} acct={:<14} prio={:<3} tier={:<12} enabled={:<5} ready={:<5} wire={:<18} today_utc={}tok{}",
                 p.name,
+                p.account_id,
+                p.priority,
+                p.cost_tier.as_str(),
+                p.enabled,
+                ready,
                 p.wire.as_str(),
-                p.needs_key,
-                p.key_name,
-                p.url,
+                today_tok,
+                if quota_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(" limits=[{quota_str}]")
+                },
             );
         }
     }
@@ -1349,87 +1807,269 @@ fn cmd_providers(data_dir: &Path, args: &[String]) -> Result<()> {
 
 fn cmd_provider(data_dir: &Path, args: &[String]) -> Result<()> {
     let Some((sub, rest)) = args.split_first() else {
-        bail!("usage: arity provider set <name> <url> --wire chat_completions|responses [--needs-key] [--key-name <k>]");
+        bail!("usage: arity provider set|rm|enable|disable|order ...");
     };
-    if sub != "set" {
-        bail!("unknown provider subcommand '{sub}'; expected 'set'");
-    }
 
-    let mut name: Option<String> = None;
-    let mut url: Option<String> = None;
-    let mut wire: Option<WireCodec> = None;
-    let mut needs_key = false;
-    let mut key_name: Option<String> = None;
-    let mut session_header: Option<String> = None;
-    let mut models: Vec<String> = Vec::new();
-    let mut as_json = false;
+    match sub.as_str() {
+        "set" => {
+            let mut name: Option<String> = None;
+            let mut url: Option<String> = None;
+            let mut wire: Option<WireCodec> = None;
+            let mut account_id: Option<String> = None;
+            let mut plan_label: Option<String> = None;
+            let mut needs_key: Option<bool> = None;
+            let mut key_name: Option<String> = None;
+            let mut session_header: Option<Option<String>> = None;
+            let mut models: Option<Vec<String>> = None;
+            let mut enabled: Option<bool> = None;
+            let mut priority: Option<i32> = None;
+            let mut cost_tier: Option<CostTier> = None;
+            let mut as_json = false;
 
-    let mut i = 0;
-    while i < rest.len() {
-        match flag_name(&rest[i]) {
-            "--wire" => {
-                let raw = take_flag_value(rest, &mut i, "--wire")?;
-                wire = Some(WireCodec::parse(&raw)?);
+            let mut i = 0;
+            while i < rest.len() {
+                match flag_name(&rest[i]) {
+                    "--wire" => {
+                        let raw = take_flag_value(rest, &mut i, "--wire")?;
+                        wire = Some(WireCodec::parse(&raw)?);
+                    }
+                    "--account" => account_id = Some(take_flag_value(rest, &mut i, "--account")?),
+                    "--plan-label" => {
+                        plan_label = Some(take_flag_value(rest, &mut i, "--plan-label")?)
+                    }
+                    "--needs-key" => needs_key = Some(true),
+                    "--no-key" => needs_key = Some(false),
+                    "--key-name" => key_name = Some(take_flag_value(rest, &mut i, "--key-name")?),
+                    "--session-header" => {
+                        let raw = take_flag_value(rest, &mut i, "--session-header")?;
+                        let trimmed = raw.trim();
+                        session_header = Some((!trimmed.is_empty()).then(|| trimmed.to_string()));
+                    }
+                    "--models" => {
+                        let raw = take_flag_value(rest, &mut i, "--models")?;
+                        models = Some(
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        );
+                    }
+                    "--enabled" => {
+                        let raw = take_flag_value(rest, &mut i, "--enabled")?;
+                        enabled = Some(match raw.trim() {
+                            "true" | "1" | "yes" => true,
+                            "false" | "0" | "no" => false,
+                            other => bail!("invalid --enabled value '{other}'; expected true or false"),
+                        });
+                    }
+                    "--priority" => {
+                        let raw = take_flag_value(rest, &mut i, "--priority")?;
+                        priority = Some(
+                            raw.parse::<i32>()
+                                .with_context(|| format!("invalid --priority '{raw}'"))?,
+                        );
+                    }
+                    "--tier" => {
+                        let raw = take_flag_value(rest, &mut i, "--tier")?;
+                        cost_tier = Some(CostTier::parse(&raw)?);
+                    }
+                    "--json" => as_json = true,
+                    other if other.starts_with('-') => {
+                        bail!("unknown flag '{other}' for provider set")
+                    }
+                    _ => {
+                        if name.is_none() {
+                            name = Some(rest[i].clone());
+                        } else if url.is_none() {
+                            url = Some(rest[i].clone());
+                        } else {
+                            bail!("unexpected positional argument '{}'", rest[i]);
+                        }
+                    }
+                }
+                i += 1;
             }
-            "--needs-key" => needs_key = true,
-            "--key-name" => key_name = Some(take_flag_value(rest, &mut i, "--key-name")?),
-            "--session-header" => {
-                session_header = Some(take_flag_value(rest, &mut i, "--session-header")?)
-            }
-            "--models" => {
-                let raw = take_flag_value(rest, &mut i, "--models")?;
-                models = raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-            }
-            "--json" => as_json = true,
-            other if other.starts_with('-') => bail!("unknown flag '{other}' for provider set"),
-            _ => {
-                if name.is_none() {
-                    name = Some(rest[i].clone());
-                } else if url.is_none() {
-                    url = Some(rest[i].clone());
+
+            let name =
+                name.ok_or_else(|| anyhow!("provider set requires <name> <url> --wire <codec>"))?;
+            let url =
+                url.ok_or_else(|| anyhow!("provider set requires <name> <url> --wire <codec>"))?;
+            let wire = wire.ok_or_else(|| {
+                anyhow!("provider set requires --wire chat_completions|responses|anthropic_messages|google_gemini")
+            })?;
+
+            let mut store = Store::open(data_dir)?;
+            let existing = store.get_provider(&name)?;
+            let explicit_account = match account_id.as_deref() {
+                Some(acc_id) => Some(
+                    store
+                        .get_account(acc_id)?
+                        .ok_or_else(|| anyhow!("unknown account '{acc_id}'; run 'arity accounts'"))?,
+                ),
+                None => None,
+            };
+            let local = catalog::is_local_url(&url);
+            let final_tier = cost_tier
+                .or_else(|| existing.as_ref().map(|e| e.cost_tier))
+                .unwrap_or(if local {
+                    CostTier::Local
                 } else {
-                    bail!("unexpected positional argument '{}'", rest[i]);
+                    CostTier::Metered
+                });
+            let final_priority = priority
+                .or_else(|| existing.as_ref().map(|e| e.priority))
+                .unwrap_or_else(|| final_tier.default_priority());
+            let final_account = explicit_account
+                .as_ref()
+                .map(|a| a.account_id.clone())
+                .or_else(|| existing.as_ref().map(|e| e.account_id.clone()))
+                .unwrap_or_default();
+            let final_plan_label = plan_label
+                .or_else(|| existing.as_ref().map(|e| e.plan_label.clone()))
+                .unwrap_or_else(|| name.clone());
+            let final_enabled =
+                enabled.unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.enabled));
+            let final_needs_key = needs_key
+                .or_else(|| explicit_account.as_ref().map(|a| a.auth_kind == AuthKind::ApiKey))
+                .or_else(|| existing.as_ref().map(|e| e.needs_key))
+                .unwrap_or(false);
+            let final_auth_kind = explicit_account
+                .as_ref()
+                .map(|a| a.auth_kind)
+                .or_else(|| existing.as_ref().map(|e| e.auth_kind))
+                .unwrap_or(if final_needs_key {
+                    AuthKind::ApiKey
+                } else {
+                    AuthKind::None
+                });
+            let final_key_name = key_name
+                .or_else(|| explicit_account.as_ref().map(|a| a.secret_slot.clone()))
+                .or_else(|| existing.as_ref().map(|e| e.key_name.clone()))
+                .unwrap_or_else(|| {
+                    if final_auth_kind == AuthKind::None && !final_needs_key {
+                        String::new()
+                    } else {
+                        name.clone()
+                    }
+                });
+            let final_session_header = session_header
+                .unwrap_or_else(|| existing.as_ref().and_then(|e| e.session_header.clone()));
+            let final_models = models
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.models.clone()).unwrap_or_default());
+
+            let config = ProviderConfig {
+                key_name: final_key_name,
+                name,
+                url,
+                wire,
+                needs_key: final_needs_key,
+                session_header: final_session_header,
+                models: final_models,
+                account_id: final_account,
+                plan_label: final_plan_label,
+                enabled: final_enabled,
+                priority: final_priority,
+                cost_tier: final_tier,
+                auth_kind: final_auth_kind,
+            };
+
+            store.upsert_provider(&config)?;
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&config)?);
+            } else {
+                println!(
+                    "saved provider={} wire={} url={} needs_key={} key_name={} priority={} tier={}",
+                    config.name,
+                    config.wire.as_str(),
+                    config.url,
+                    config.needs_key,
+                    config.key_name,
+                    config.priority,
+                    config.cost_tier.as_str(),
+                );
+            }
+            Ok(())
+        }
+        "rm" => {
+            let mut name: Option<String> = None;
+            let mut as_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other if other.starts_with('-') => bail!("unknown flag '{other}' for provider rm"),
+                    _ => {
+                        if name.is_none() {
+                            name = Some(arg.clone());
+                        } else {
+                            bail!("unexpected positional argument '{arg}'");
+                        }
+                    }
                 }
             }
+            let name = name.ok_or_else(|| anyhow!("provider rm requires <name>"))?;
+            let mut store = Store::open(data_dir)?;
+            ensure!(store.delete_provider(&name)?, "provider '{name}' not found");
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "deleted": name }))?);
+            } else {
+                println!("removed provider '{name}'");
+            }
+            Ok(())
         }
-        i += 1;
+        "enable" | "disable" => {
+            let name = rest
+                .first()
+                .ok_or_else(|| anyhow!("provider {sub} requires <name>"))?;
+            let enabled = sub == "enable";
+            let mut store = Store::open(data_dir)?;
+            ensure!(store.set_plan_enabled(name, enabled)?, "provider '{name}' not found");
+            println!("provider '{name}' {}", if enabled { "enabled" } else { "disabled" });
+            Ok(())
+        }
+        "order" => {
+            let mut ordered: Vec<String> = Vec::new();
+            let mut as_json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other if other.starts_with('-') => {
+                        bail!("unknown flag '{other}' for provider order")
+                    }
+                    _ => ordered.push(arg.clone()),
+                }
+            }
+            ensure!(!ordered.is_empty(), "provider order requires at least one <plan> name");
+            let mut store = Store::open(data_dir)?;
+            let known: std::collections::HashSet<String> = store
+                .list_providers()?
+                .into_iter()
+                .map(|p| p.name)
+                .collect();
+            for name in &ordered {
+                ensure!(
+                    known.contains(name.trim()),
+                    "unknown plan '{name}'; run 'arity providers' to list configured plans"
+                );
+            }
+            store.set_plan_priorities(&ordered)?;
+            let updated = store.list_providers()?;
+            if as_json {
+                let out: Vec<Value> = updated
+                    .iter()
+                    .map(|p| json!({ "name": p.name, "priority": p.priority }))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                for p in &updated {
+                    println!("{:>3}  {}", p.priority, p.name);
+                }
+            }
+            Ok(())
+        }
+        other => bail!("unknown provider subcommand '{other}'; expected set, rm, enable, disable, or order"),
     }
-
-    let name = name.ok_or_else(|| anyhow!("provider set requires <name> <url> --wire <codec>"))?;
-    let url = url.ok_or_else(|| anyhow!("provider set requires <name> <url> --wire <codec>"))?;
-    let wire = wire.ok_or_else(|| anyhow!("provider set requires --wire chat_completions|responses"))?;
-
-    let config = ProviderConfig {
-        key_name: key_name.unwrap_or_else(|| name.clone()),
-        name,
-        url,
-        wire,
-        needs_key,
-        session_header,
-        models,
-    };
-
-    let mut store = Store::open(data_dir)?;
-    store.upsert_provider(&config)?;
-
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&config)?);
-    } else {
-        println!(
-            "saved provider={} wire={} url={} needs_key={} key_name={}",
-            config.name,
-            config.wire.as_str(),
-            config.url,
-            config.needs_key,
-            config.key_name,
-        );
-    }
-    Ok(())
 }
 
 fn cmd_limits(data_dir: &Path, args: &[String]) -> Result<()> {
@@ -1451,20 +2091,126 @@ fn cmd_limits(data_dir: &Path, args: &[String]) -> Result<()> {
     }
 
     let store = Store::open(data_dir)?;
-    let limits = store.list_rate_limits(provider.as_deref())?;
+    let now = now_ms();
+    let windows = store.list_quota_windows(provider.as_deref(), now)?;
+    let daily: Vec<_> = store
+        .list_daily_usage(now)?
+        .into_iter()
+        .filter(|d| provider.as_deref().is_none_or(|p| d.provider == p))
+        .collect();
+
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&limits)?);
-    } else if limits.is_empty() {
-        println!("no rate limits recorded");
+        println!("{}", serde_json::to_string_pretty(&windows)?);
+    } else if windows.is_empty() && daily.is_empty() {
+        println!("no rate limits or daily token usage recorded");
     } else {
-        for r in &limits {
-            let reset = r
-                .reset_secs
-                .map_or_else(|| "-".into(), |s| format!("{s}s"));
+        for r in &windows {
+            let reset = if r.refilled {
+                "refilled".to_string()
+            } else {
+                r.seconds_until_reset
+                    .map_or_else(|| "-".into(), |s| format!("{s}s"))
+            };
             println!(
-                "{:<14} {:<18} remaining={}/{} reset={} observed_ms={}",
-                r.provider, r.limit_name, r.remaining, r.limit_val, reset, r.observed_ms,
+                "{:<14} {:<18} remaining={}/{} ({:.0}%) reset={} observed_ms={}",
+                r.provider,
+                r.limit_name,
+                r.remaining,
+                r.limit_val,
+                r.remaining_fraction * 100.0,
+                reset,
+                r.observed_ms,
             );
+        }
+        for d in &daily {
+            println!(
+                "{:<14} daily_utc={} total={} (in={} cached={} out={} turns={})",
+                d.provider,
+                d.utc_date,
+                d.total_tokens,
+                d.input_tokens,
+                d.cached_tokens,
+                d.output_tokens,
+                d.turns,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_codex_slot_flag(data_dir: &Path, args: &[String], cmd_name: &str) -> Result<Option<String>> {
+    let mut account: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match flag_name(&args[i]) {
+            "--account" | "--slot" => {
+                account = Some(take_flag_value(args, &mut i, "--account")?);
+            }
+            other => bail!("unknown argument '{other}' for {cmd_name}"),
+        }
+        i += 1;
+    }
+    let Some(id_or_slot) = account else {
+        return Ok(None);
+    };
+    let store = Store::open(data_dir)?;
+    if let Some(acc) = store.get_account(&id_or_slot)? {
+        ensure!(
+            acc.auth_kind == AuthKind::CodexOauth,
+            "account '{}' uses '{}' auth, not ChatGPT OAuth",
+            acc.account_id,
+            acc.auth_kind.as_str()
+        );
+        return Ok(Some(acc.secret_slot));
+    }
+    Ok(Some(id_or_slot))
+}
+
+fn cmd_login(data_dir: &Path, args: &[String]) -> Result<()> {
+    let slot = resolve_codex_slot_flag(data_dir, args, "login")?
+        .unwrap_or_else(|| "codex".to_string());
+    let who = secrets::codex_auth::login_slot(data_dir, &slot)?;
+    println!("signed in as {who} (slot={slot})");
+    Ok(())
+}
+
+fn cmd_logout(data_dir: &Path, args: &[String]) -> Result<()> {
+    let slot = resolve_codex_slot_flag(data_dir, args, "logout")?
+        .unwrap_or_else(|| "codex".to_string());
+    secrets::codex_auth::logout_slot(data_dir, &slot)?;
+    println!("signed out (slot={slot})");
+    Ok(())
+}
+
+fn cmd_whoami(data_dir: &Path, args: &[String]) -> Result<()> {
+    if let Some(slot) = resolve_codex_slot_flag(data_dir, args, "whoami")? {
+        match secrets::codex_auth::account_slot(data_dir, &slot) {
+            Some(who) => println!("{who} (slot={slot})"),
+            None => println!("not signed in (slot={slot})"),
+        }
+        return Ok(());
+    }
+    let store = Store::open(data_dir)?;
+    let oauth_accounts: Vec<_> = store
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| a.auth_kind == AuthKind::CodexOauth)
+        .collect();
+    if oauth_accounts.is_empty() {
+        match secrets::codex_auth::account(data_dir) {
+            Some(who) => println!("{who}"),
+            None => println!("not signed in"),
+        }
+    } else if oauth_accounts.len() == 1 {
+        match secrets::codex_auth::account_slot(data_dir, &oauth_accounts[0].secret_slot) {
+            Some(who) => println!("{who}"),
+            None => println!("not signed in"),
+        }
+    } else {
+        for acc in oauth_accounts {
+            let status = secrets::codex_auth::account_slot(data_dir, &acc.secret_slot)
+                .unwrap_or_else(|| "not signed in".into());
+            println!("{:<22} {:<24} {}", acc.account_id, acc.label, status);
         }
     }
     Ok(())

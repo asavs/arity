@@ -162,48 +162,128 @@ struct ThreadView: View {
 
     private var modelPickerMenu: some View {
         let current = store.activeModelForSelectedThread
-        let grouped = Dictionary(grouping: store.models, by: \.provider)
-        let providerNames = grouped.keys.sorted()
+        let activeCanonical = store.canonicalModel(forSpec: current)
+        let activeRoute = store.route(forSpec: current)
+        let readyModels = store.canonicalModels.filter(\.ready)
+        let unreadyModels = store.canonicalModels.filter { !$0.ready }
+        let readyRoutes = activeCanonical?.routes.filter(\.ready) ?? []
 
-        return Menu {
-            ForEach(providerNames, id: \.self) { provider in
-                Section(provider) {
-                    ForEach(grouped[provider] ?? [], id: \.spec) { option in
-                        Button {
-                            store.setModelOverride(option.spec)
-                        } label: {
-                            HStack {
-                                Text(option.modelId)
-                                if option.spec == current {
-                                    Image(systemName: "checkmark")
+        return HStack(spacing: 6) {
+            Menu {
+                if !readyModels.isEmpty {
+                    Section("Models") {
+                        ForEach(readyModels, id: \.canonicalId) { model in
+                            Button {
+                                store.setModelOverride(model.defaultSpec)
+                            } label: {
+                                HStack {
+                                    if model.readyRouteCount >= 2 {
+                                        Text("\(model.displayName) · \(model.readyRouteCount) plans")
+                                    } else {
+                                        Text("\(model.displayName) · \(model.defaultPlanLabel)")
+                                    }
+                                    if activeCanonical?.canonicalId == model.canonicalId {
+                                        Image(systemName: "checkmark")
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                if !unreadyModels.isEmpty {
+                    Section("Needs Setup") {
+                        ForEach(unreadyModels, id: \.canonicalId) { model in
+                            Button {
+                                store.setModelOverride(model.defaultSpec)
+                            } label: {
+                                HStack {
+                                    Text("\(model.displayName) (setup needed)")
+                                    if activeCanonical?.canonicalId == model.canonicalId {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+                Button("Refresh Local Models") {
+                    Task { await store.refreshLocalModels() }
+                }
+                Button("Accounts & Route Priority…") {
+                    store.openSettings()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(activeCanonical?.displayName ?? shortModelName(current))
+                        .font(.callout)
+                        .lineLimit(1)
+                    if readyRoutes.count == 1,
+                       let single = readyRoutes.first,
+                       single.spec == current {
+                        Text("· \(single.planLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if readyRoutes.count < 2, let activeRoute {
+                        Text("· \(activeRoute.planLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
             }
-            Divider()
-            Button("Refresh Local Models") {
-                Task { await store.refreshLocalModels() }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("Model Picker")
+            .help("Choose canonical model for the next turn (\(current))")
+
+            // Progressive disclosure of overlap: show `via <Plan>` pill ONLY when >= 2 ready enabled plans serve this model.
+            if readyRoutes.count >= 2 {
+                Menu {
+                    Section("Route Priority") {
+                        ForEach(readyRoutes, id: \.spec) { route in
+                            Button {
+                                store.setModelOverride(route.spec)
+                            } label: {
+                                HStack {
+                                    Text("\(route.accountLabel) · \(route.planLabel) (\(route.costTier))")
+                                    if route.spec == current {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("via \(activeRoute?.planLabel ?? activeCanonical?.defaultPlanLabel ?? "Plan")")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("Route Picker")
+                .help("Override plan route for \(activeCanonical?.displayName ?? current)")
             }
-        } label: {
-            HStack(spacing: 4) {
-                Text(shortModelName(current))
-                    .font(.callout)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Model Picker")
-        .help("Choose model for the next turn (\(current))")
     }
 
     // MARK: - Banners

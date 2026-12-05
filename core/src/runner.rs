@@ -636,7 +636,7 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::types::{ProviderConfig, WireCodec};
+    use crate::types::{AuthKind, CostTier, ProviderConfig, WireCodec};
 
     struct TestDir(PathBuf);
 
@@ -815,6 +815,12 @@ mod tests {
                 key_name: String::new(),
                 session_header: None,
                 models: vec![],
+                account_id: String::new(),
+                plan_label: name.into(),
+                enabled: true,
+                priority: 100,
+                cost_tier: CostTier::Local,
+                auth_kind: AuthKind::None,
             })
             .unwrap();
     }

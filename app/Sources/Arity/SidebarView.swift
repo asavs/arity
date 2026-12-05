@@ -26,7 +26,7 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
-            if !store.models.contains(where: { $0.ready }) {
+            if !store.hasAnyReadyModel {
                 Button("Configure Providers…", systemImage: "gearshape") {
                     store.openSettings()
                 }

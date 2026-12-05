@@ -303,6 +303,8 @@ impl ToolReceiptStatus {
 pub enum WireCodec {
     ChatCompletions,
     Responses,
+    AnthropicMessages,
+    GoogleGemini,
 }
 
 impl WireCodec {
@@ -310,16 +312,117 @@ impl WireCodec {
         match self {
             Self::ChatCompletions => "chat_completions",
             Self::Responses => "responses",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::GoogleGemini => "google_gemini",
         }
+    }
+
+    pub fn is_supported(self) -> bool {
+        matches!(self, Self::ChatCompletions | Self::Responses)
     }
 
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         match s.trim() {
             "chat_completions" => Ok(Self::ChatCompletions),
             "responses" => Ok(Self::Responses),
-            other => anyhow::bail!("unknown wire codec '{other}'; expected chat_completions or responses"),
+            "anthropic_messages" => Ok(Self::AnthropicMessages),
+            "google_gemini" => Ok(Self::GoogleGemini),
+            other => anyhow::bail!(
+                "unknown wire codec '{other}'; expected chat_completions, responses, anthropic_messages, or google_gemini"
+            ),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    ApiKey,
+    CodexOauth,
+    #[default]
+    None,
+}
+
+impl AuthKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::CodexOauth => "codex_oauth",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s.trim() {
+            "api_key" => Ok(Self::ApiKey),
+            "codex_oauth" => Ok(Self::CodexOauth),
+            "none" => Ok(Self::None),
+            other => anyhow::bail!("unknown auth kind '{other}'; expected api_key, codex_oauth, or none"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostTier {
+    Local,
+    Free,
+    Promo,
+    Subscription,
+    #[default]
+    Metered,
+}
+
+impl CostTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Free => "free",
+            Self::Promo => "promo",
+            Self::Subscription => "subscription",
+            Self::Metered => "metered",
+        }
+    }
+
+    pub fn default_priority(self) -> i32 {
+        match self {
+            Self::Local => 10,
+            Self::Promo => 15,
+            Self::Subscription => 25,
+            Self::Free => 40,
+            Self::Metered => 80,
+        }
+    }
+
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s.trim() {
+            "local" => Ok(Self::Local),
+            "free" => Ok(Self::Free),
+            "promo" => Ok(Self::Promo),
+            "subscription" => Ok(Self::Subscription),
+            "metered" => Ok(Self::Metered),
+            other => anyhow::bail!(
+                "unknown cost tier '{other}'; expected local, free, promo, subscription, or metered"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfig {
+    pub account_id: String,
+    pub vendor: String,
+    pub label: String,
+    pub auth_kind: AuthKind,
+    pub secret_slot: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_priority() -> i32 {
+    100
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +434,43 @@ pub struct ProviderConfig {
     pub key_name: String,
     pub session_header: Option<String>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub plan_label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub cost_tier: CostTier,
+    #[serde(default)]
+    pub auth_kind: AuthKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanProbe {
+    pub provider: String,
+    pub reachable: bool,
+    pub last_checked_ms: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalModelRow {
+    pub canonical_id: String,
+    pub display_name: String,
+    pub family: String,
+    pub benchmark_rank: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanModelRow {
+    pub provider: String,
+    pub wire_model_id: String,
+    pub canonical_id: String,
+    pub source: String,
+    pub discovered_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +481,31 @@ pub struct RateLimitRecord {
     pub remaining: u64,
     pub reset_secs: Option<u64>,
     pub observed_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub provider: String,
+    pub limit_name: String,
+    pub limit_val: u64,
+    pub remaining: u64,
+    pub reset_secs: Option<u64>,
+    pub seconds_until_reset: Option<u64>,
+    pub reset_at_ms: Option<i64>,
+    pub observed_ms: i64,
+    pub refilled: bool,
+    pub remaining_fraction: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyUsage {
+    pub provider: String,
+    pub utc_date: String,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub turns: u64,
 }
 
 pub fn now_ms() -> i64 {

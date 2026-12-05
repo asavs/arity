@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::secrets;
 use crate::types::{
-    Entry, EntryKind, InterruptReason, ModelStreamOutcome, ProviderConfig, RateLimitRecord,
-    TokenUsage, ToolCallItem, ToolSpec, WireCodec, now_ms,
+    AuthKind, Entry, EntryKind, InterruptReason, ModelStreamOutcome, ProviderConfig,
+    RateLimitRecord, TokenUsage, ToolCallItem, ToolSpec, WireCodec, now_ms,
 };
 
 const USER_AGENT: &str = "Arity/0.0.1";
@@ -56,11 +56,32 @@ pub fn resolve_model(
             )
         })?;
 
-    let (bearer_token, account_id) = if provider.name == "codex" {
-        let (token, acc) = secrets::codex_auth::access(data_dir)?;
+    if !provider.enabled {
+        bail!(
+            "provider '{}' is disabled; enable it in Settings or run `arity provider enable {}`",
+            provider.name,
+            provider.name
+        );
+    }
+    if !provider.wire.is_supported() {
+        bail!(
+            "provider '{}' uses wire codec '{}' which is planned for 0.0.4 and not yet executable",
+            provider.name,
+            provider.wire.as_str()
+        );
+    }
+
+    let is_codex_oauth = provider.auth_kind == AuthKind::CodexOauth || provider.name == "codex";
+    let (bearer_token, account_id) = if is_codex_oauth {
+        let slot = if provider.key_name.is_empty() {
+            "codex"
+        } else {
+            provider.key_name.as_str()
+        };
+        let (token, acc) = secrets::codex_auth::access_slot(data_dir, slot)?;
         let account_id = (!acc.is_empty()).then_some(acc);
         (Some(token), account_id)
-    } else if provider.needs_key {
+    } else if provider.needs_key || provider.auth_kind == AuthKind::ApiKey {
         let key = secrets::keys::get(data_dir, &provider.key_name).ok_or_else(|| {
             anyhow!(
                 "provider '{}' requires an API key ('{}'); run `arity key set {}`",
@@ -71,10 +92,8 @@ pub fn resolve_model(
         })?;
         (Some(key), None)
     } else {
-        let optional_key = (!provider.key_name.is_empty())
-            .then(|| secrets::keys::get(data_dir, &provider.key_name))
-            .flatten();
-        (optional_key, None)
+        // AuthKind::None plans never inherit unrelated keys from keys.json.
+        (None, None)
     };
 
     Ok(ResolvedModel {
@@ -332,6 +351,10 @@ impl ModelClient {
             WireCodec::Responses => {
                 self.stream_responses(resolved, session_id, &prompt, tools, control, observed_limits)
             }
+            other => Err(anyhow!(
+                "wire codec '{}' is planned for 0.0.4 and not yet executable",
+                other.as_str()
+            )),
         };
 
         result.map_err(|err| redact_error(err, resolved.bearer_token.as_deref()))
@@ -1155,6 +1178,8 @@ mod tests {
         Ok((format!("http://127.0.0.1:{port}/v1"), captured))
     }
 
+    use crate::types::CostTier;
+
     fn test_provider(name: &str, url: String, wire: WireCodec) -> ProviderConfig {
         ProviderConfig {
             name: name.into(),
@@ -1164,6 +1189,12 @@ mod tests {
             key_name: String::new(),
             session_header: None,
             models: vec![],
+            account_id: String::new(),
+            plan_label: name.into(),
+            enabled: true,
+            priority: 100,
+            cost_tier: CostTier::Metered,
+            auth_kind: AuthKind::None,
         }
     }
 
@@ -1341,6 +1372,12 @@ mod tests {
                 key_name: "openai".into(),
                 session_header: None,
                 models: vec![],
+                account_id: "openai-api".into(),
+                plan_label: "Chat".into(),
+                enabled: true,
+                priority: 70,
+                cost_tier: CostTier::Metered,
+                auth_kind: AuthKind::ApiKey,
             },
             ProviderConfig {
                 name: "mlx".into(),
@@ -1350,6 +1387,12 @@ mod tests {
                 key_name: String::new(),
                 session_header: None,
                 models: vec![],
+                account_id: "this-mac".into(),
+                plan_label: "Local MLX".into(),
+                enabled: true,
+                priority: 10,
+                cost_tier: CostTier::Local,
+                auth_kind: AuthKind::None,
             },
         ];
 
@@ -1377,9 +1420,15 @@ mod tests {
             url: "https://api.openai.com/v1".into(),
             wire: WireCodec::Responses,
             needs_key: false,
-            key_name: String::new(),
+            key_name: "codex".into(),
             session_header: None,
             models: vec![],
+            account_id: "openai-codex".into(),
+            plan_label: "ChatGPT Sign-In".into(),
+            enabled: true,
+            priority: 20,
+            cost_tier: CostTier::Subscription,
+            auth_kind: AuthKind::CodexOauth,
         }];
         assert!(resolve_model("codex:gpt-6.1-terra", &dir, &codex_providers).is_err());
 

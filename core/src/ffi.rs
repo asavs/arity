@@ -4,20 +4,21 @@
 //! appends idempotent intents to SQLite, reads/tails projections, and spawns the
 //! detached `arity worker --thread <id> --once` binary when no live lease exists.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::catalog;
 use crate::runner::DEFAULT_SYSTEM_PROMPT;
 use crate::secrets;
 use crate::store::{LeaseRow, Store};
 use crate::types::{
-    DeliveryMode, Entry, EntryKind, ProviderConfig, StoreError, ThreadRow, ThreadStatus, WireCodec,
-    now_ms,
+    AccountConfig, AuthKind, CostTier, DailyUsage, DeliveryMode, Entry, EntryKind, PlanModelRow,
+    PlanProbe, ProviderConfig, QuotaWindow, StoreError, ThreadRow, ThreadStatus, WireCodec, now_ms,
 };
 use crate::workspace;
 
@@ -174,11 +175,110 @@ pub struct UiRateLimit {
     pub observed_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct UiQuotaWindow {
+    pub provider: String,
+    pub limit_name: String,
+    pub limit_val: u64,
+    pub remaining: u64,
+    pub reset_secs: Option<u64>,
+    pub seconds_until_reset: Option<u64>,
+    pub reset_at_ms: Option<i64>,
+    pub observed_ms: i64,
+    pub refilled: bool,
+    pub remaining_fraction: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UiDailyUsage {
+    pub provider: String,
+    pub utc_date: String,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub turns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct UiPlanInfo {
+    pub name: String,
+    pub account_id: String,
+    pub account_label: String,
+    pub plan_label: String,
+    pub url: String,
+    pub wire: String,
+    pub wire_supported: bool,
+    pub needs_key: bool,
+    pub key_name: String,
+    pub session_header: Option<String>,
+    pub models: Vec<String>,
+    pub discovered_models: Vec<String>,
+    pub enabled: bool,
+    pub priority: i32,
+    pub cost_tier: String,
+    pub auth_kind: String,
+    pub ready: bool,
+    pub local: bool,
+    pub reachable: Option<bool>,
+    pub last_checked_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub quota_windows: Vec<UiQuotaWindow>,
+    pub daily_usage: UiDailyUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct UiAccountCard {
+    pub account_id: String,
+    pub vendor: String,
+    pub label: String,
+    pub auth_kind: String,
+    pub secret_slot: String,
+    pub auth_configured: bool,
+    pub auth_identity: Option<String>,
+    pub ready: bool,
+    pub reachable: Option<bool>,
+    pub reachable_model_count: u32,
+    pub last_checked_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub plans: Vec<UiPlanInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UiModelRoute {
+    pub spec: String,
+    pub provider: String,
+    pub account_id: String,
+    pub account_label: String,
+    pub plan_label: String,
+    pub wire_model_id: String,
+    pub wire: String,
+    pub wire_supported: bool,
+    pub cost_tier: String,
+    pub priority: i32,
+    pub ready: bool,
+    pub local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UiCanonicalModel {
+    pub canonical_id: String,
+    pub display_name: String,
+    pub family: String,
+    pub benchmark_rank: u32,
+    pub default_spec: String,
+    pub default_plan: String,
+    pub default_plan_label: String,
+    pub ready: bool,
+    pub local: bool,
+    pub ready_route_count: u32,
+    pub routes: Vec<UiModelRoute>,
+}
+
 #[derive(uniffi::Object)]
 pub struct ArityClient {
     data_dir: PathBuf,
     worker_bin: PathBuf,
-    local_models: Mutex<HashMap<String, Vec<String>>>,
 }
 
 #[uniffi::export]
@@ -202,13 +302,12 @@ impl ArityClient {
             .map(PathBuf::from)
             .unwrap_or_else(resolve_sibling_worker_bin);
 
-        // Initialize database schema & builtin providers eagerly.
+        // Initialize database schema & builtin accounts/plans eagerly.
         let _ = Store::open(&data_dir)?;
 
         Ok(Arc::new(Self {
             data_dir,
             worker_bin,
-            local_models: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -282,26 +381,34 @@ impl ArityClient {
     pub fn available_models(&self) -> Result<Vec<UiModelOption>, FfiError> {
         let store = Store::open(&self.data_dir)?;
         let providers = store.list_providers()?;
-        let cached = self
-            .local_models
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let probes: HashMap<String, PlanProbe> = store
+            .list_plan_probes()?
+            .into_iter()
+            .map(|p| (p.provider.clone(), p))
+            .collect();
+        let all_plan_models = store.list_plan_models(None)?;
+        let mut by_provider: HashMap<String, Vec<PlanModelRow>> = HashMap::new();
+        for pm in all_plan_models {
+            by_provider.entry(pm.provider.clone()).or_default().push(pm);
+        }
 
         let mut out = Vec::new();
         for p in providers {
-            let ready = provider_is_ready(&self.data_dir, &p);
-            let local = is_local_url(&p.url);
+            if !p.enabled || store.provider_is_hidden_oauth(&p) {
+                continue;
+            }
+            let ready = store.provider_is_ready(&p, &probes);
+            let local = catalog::is_local_url(&p.url);
             let mut seen = HashSet::new();
 
-            // Prefer freshly discovered local models first if available, then configured models.
-            if let Some(live_models) = cached.get(&p.name) {
-                for m in live_models {
-                    if !m.trim().is_empty() && seen.insert(m.clone()) {
+            // Prefer persisted discovered models first, then configured models.
+            if let Some(pms) = by_provider.get(&p.name) {
+                for pm in pms {
+                    if !pm.wire_model_id.trim().is_empty() && seen.insert(pm.wire_model_id.clone()) {
                         out.push(UiModelOption {
-                            spec: format!("{}:{m}", p.name),
+                            spec: format!("{}:{}", p.name, pm.wire_model_id),
                             provider: p.name.clone(),
-                            model_id: m.clone(),
+                            model_id: pm.wire_model_id.clone(),
                             ready,
                             local,
                         });
@@ -324,48 +431,37 @@ impl ArityClient {
     }
 
     pub fn refresh_local_models(&self) -> Result<Vec<UiModelOption>, FfiError> {
-        let store = Store::open(&self.data_dir)?;
+        let mut store = Store::open(&self.data_dir)?;
         let providers = store.list_providers()?;
-        let mut discovered: HashMap<String, Vec<String>> = HashMap::new();
-
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_millis(800))
-            .timeout(Duration::from_millis(800))
-            .build()
-            .ok();
-
-        if let Some(http) = client {
-            for p in &providers {
-                if !is_local_url(&p.url) {
-                    continue;
-                }
-                let endpoint = format!("{}/models", p.url.trim_end_matches('/'));
-                if let Ok(resp) = http.get(&endpoint).send()
-                    && resp.status().is_success()
-                    && let Ok(val) = resp.json::<Value>()
-                    && let Some(arr) = val.get("data").and_then(Value::as_array)
-                {
-                    let models: Vec<String> = arr
-                        .iter()
-                        .filter_map(|item| item.get("id").and_then(Value::as_str))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    if !models.is_empty() {
-                        discovered.insert(p.name.clone(), models);
-                    }
-                }
+        for p in &providers {
+            if !p.enabled || !catalog::is_local_url(&p.url) {
+                continue;
             }
+            probe_and_persist_plan(&mut store, &self.data_dir, p, 800);
         }
-
-        if let Ok(mut guard) = self.local_models.lock() {
-            for (k, v) in discovered {
-                guard.insert(k, v);
-            }
-        }
-
         self.available_models()
+    }
+
+    pub fn refresh_account_models(&self, account_id: String) -> Result<UiAccountCard, FfiError> {
+        let account_id = account_id.trim().to_string();
+        let mut store = Store::open(&self.data_dir)?;
+        let providers = store.list_providers()?;
+        for p in &providers {
+            if p.account_id != account_id || !p.enabled {
+                continue;
+            }
+            let timeout_ms = if catalog::is_local_url(&p.url) {
+                800
+            } else {
+                3_000
+            };
+            probe_and_persist_plan(&mut store, &self.data_dir, p, timeout_ms);
+        }
+        let cards = build_account_cards(&store, &self.data_dir)?;
+        cards
+            .into_iter()
+            .find(|c| c.account_id == account_id)
+            .ok_or_else(|| FfiError::msg(format!("account '{account_id}' not found")))
     }
 
     pub fn create_thread(
@@ -375,24 +471,26 @@ impl ArityClient {
         source_dir: Option<String>,
         request_id: Option<String>,
     ) -> Result<String, FfiError> {
-        let model = model.trim().to_string();
-        if model.is_empty() || !model.contains(':') {
-            return Err(FfiError::msg(format!(
-                "model spec must be '<provider>:<model_id>', got '{model}'"
-            )));
+        let raw_model = model.trim().to_string();
+        if raw_model.is_empty() {
+            return Err(FfiError::msg("model spec must not be empty"));
         }
 
         let mut store = Store::open(&self.data_dir)?;
-        let final_id = match thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => id.to_string(),
-            None => next_thread_slug(&store, "chat")?,
-        };
         let req_id = request_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(random_req_id);
+        if let Some(existing) = store.find_entry_by_request_id(&req_id)? {
+            return Ok(existing.thread_id);
+        }
+        let model = store.resolve_model_spec(&raw_model, None)?;
+        let final_id = match thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => next_thread_slug(&store, "chat")?,
+        };
 
         let already_exists = store.get_thread(&final_id)?.is_some();
         let clean_source = source_dir
@@ -688,14 +786,302 @@ impl ArityClient {
         })
     }
 
+    pub fn list_accounts(&self) -> Result<Vec<UiAccountCard>, FfiError> {
+        let store = Store::open(&self.data_dir)?;
+        build_account_cards(&store, &self.data_dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_account_with_plan(
+        &self,
+        vendor: String,
+        label: String,
+        auth_kind: String,
+        secret_slot: Option<String>,
+        plan_name: Option<String>,
+        plan_label: Option<String>,
+        url: Option<String>,
+        wire: Option<String>,
+        cost_tier: Option<String>,
+        models: Vec<String>,
+    ) -> Result<UiAccountCard, FfiError> {
+        let label = label.trim().to_string();
+        if label.is_empty() {
+            return Err(FfiError::msg("account label is required"));
+        }
+        let vendor_clean = {
+            let v = vendor.trim().to_ascii_lowercase();
+            if v.is_empty() { "custom".to_string() } else { v }
+        };
+        let auth_kind = AuthKind::parse(&auth_kind)?;
+
+        let default_url = match (vendor_clean.as_str(), auth_kind) {
+            ("openai", _) => "https://api.openai.com/v1",
+            ("opencode", _) => "https://opencode.ai/inference/openai/v1",
+            ("nous", _) => "https://inference-api.nousresearch.com/v1",
+            ("anthropic", _) => "https://api.anthropic.com/v1",
+            ("google", _) => "https://generativelanguage.googleapis.com/v1beta",
+            ("local", _) => "http://127.0.0.1:8080/v1",
+            _ => "http://127.0.0.1:8080/v1",
+        };
+        let final_url = url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_url)
+            .to_string();
+
+        let final_wire = match wire.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(w) => WireCodec::parse(w)?,
+            None => match (vendor_clean.as_str(), auth_kind) {
+                ("openai", _) => WireCodec::Responses,
+                ("anthropic", _) => WireCodec::AnthropicMessages,
+                ("google", _) => WireCodec::GoogleGemini,
+                _ => WireCodec::ChatCompletions,
+            },
+        };
+
+        let final_tier = match cost_tier.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => CostTier::parse(t)?,
+            None => match auth_kind {
+                AuthKind::CodexOauth => CostTier::Subscription,
+                AuthKind::None if catalog::is_local_url(&final_url) => CostTier::Local,
+                _ => CostTier::Metered,
+            },
+        };
+
+        let final_models: Vec<String> = {
+            let cleaned: Vec<String> = models
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                cleaned
+            } else if auth_kind == AuthKind::CodexOauth {
+                vec!["gpt-6.1-terra".into(), "gpt-6.2-sol".into()]
+            } else if vendor_clean == "openai" {
+                vec!["gpt-4.1".into(), "gpt-4.1-mini".into(), "o4-mini".into()]
+            } else if vendor_clean == "anthropic" {
+                vec!["claude-sonnet-4-5".into(), "claude-opus-4-5".into()]
+            } else if vendor_clean == "google" {
+                vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()]
+            } else {
+                Vec::new()
+            }
+        };
+
+        let mut store = Store::open(&self.data_dir)?;
+        let acc = store.create_account_with_plan(
+            &vendor_clean,
+            &label,
+            auth_kind,
+            secret_slot.as_deref(),
+            plan_name.as_deref(),
+            plan_label.as_deref(),
+            &final_url,
+            final_wire,
+            final_tier,
+            &final_models,
+        )?;
+
+        let cards = build_account_cards(&store, &self.data_dir)?;
+        cards
+            .into_iter()
+            .find(|c| c.account_id == acc.account_id)
+            .ok_or_else(|| {
+                FfiError::msg(format!("failed to load created account '{}'", acc.account_id))
+            })
+    }
+
+    pub fn rename_account(&self, account_id: String, new_label: String) -> Result<(), FfiError> {
+        let account_id = account_id.trim();
+        if account_id.is_empty() {
+            return Err(FfiError::msg("account_id is required"));
+        }
+        let mut store = Store::open(&self.data_dir)?;
+        if !store.rename_account(account_id, &new_label)? {
+            return Err(FfiError::msg(format!("account '{account_id}' not found")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_account(&self, account_id: String) -> Result<(), FfiError> {
+        let account_id = account_id.trim();
+        if account_id.is_empty() {
+            return Err(FfiError::msg("account_id is required"));
+        }
+        let mut store = Store::open(&self.data_dir)?;
+        let Some((acc, slot_still_used)) = store.delete_account(account_id)? else {
+            return Err(FfiError::msg(format!("account '{account_id}' not found")));
+        };
+        if !slot_still_used && !acc.secret_slot.is_empty() {
+            match acc.auth_kind {
+                AuthKind::CodexOauth => {
+                    secrets::codex_auth::remove_slot(&self.data_dir, &acc.secret_slot)?;
+                }
+                AuthKind::ApiKey => {
+                    secrets::keys::set(&self.data_dir, &acc.secret_slot, "")?;
+                }
+                AuthKind::None => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_plan(
+        &self,
+        name: String,
+        account_id: String,
+        plan_label: String,
+        url: String,
+        wire: String,
+        needs_key: bool,
+        key_name: String,
+        session_header: Option<String>,
+        models: Vec<String>,
+        enabled: bool,
+        priority: i32,
+        cost_tier: String,
+    ) -> Result<(), FfiError> {
+        let name = name.trim().to_string();
+        let url = url.trim().to_string();
+        if name.is_empty() || url.is_empty() {
+            return Err(FfiError::msg("plan name and url are required"));
+        }
+        let wire = WireCodec::parse(&wire)?;
+        let cost_tier = CostTier::parse(&cost_tier)?;
+        let account_id = account_id.trim().to_string();
+        let plan_label = {
+            let trimmed = plan_label.trim();
+            if trimmed.is_empty() {
+                name.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let session_header = session_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let models = models
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+
+        let mut store = Store::open(&self.data_dir)?;
+        let account = if !account_id.is_empty() {
+            Some(
+                store
+                    .get_account(&account_id)?
+                    .ok_or_else(|| FfiError::msg(format!("account '{account_id}' not found")))?,
+            )
+        } else {
+            None
+        };
+        let auth_kind = account
+            .as_ref()
+            .map(|a| a.auth_kind)
+            .unwrap_or(if name == "codex" {
+                AuthKind::CodexOauth
+            } else if needs_key {
+                AuthKind::ApiKey
+            } else {
+                AuthKind::None
+            });
+        let final_key_name = if !key_name.trim().is_empty() {
+            key_name.trim().to_string()
+        } else if let Some(acc) = &account {
+            acc.secret_slot.clone()
+        } else if auth_kind == AuthKind::None && !needs_key {
+            String::new()
+        } else {
+            name.clone()
+        };
+
+        store.upsert_provider(&ProviderConfig {
+            name,
+            url,
+            wire,
+            needs_key: auth_kind == AuthKind::ApiKey || needs_key,
+            key_name: final_key_name,
+            session_header,
+            models,
+            account_id,
+            plan_label,
+            enabled,
+            priority,
+            cost_tier,
+            auth_kind,
+        })?;
+        Ok(())
+    }
+
+    pub fn set_plan_enabled(&self, name: String, enabled: bool) -> Result<(), FfiError> {
+        let mut store = Store::open(&self.data_dir)?;
+        if !store.set_plan_enabled(name.trim(), enabled)? {
+            return Err(FfiError::msg(format!("plan '{}' not found", name.trim())));
+        }
+        Ok(())
+    }
+
+    pub fn delete_plan(&self, name: String) -> Result<(), FfiError> {
+        let mut store = Store::open(&self.data_dir)?;
+        if !store.delete_provider(name.trim())? {
+            return Err(FfiError::msg(format!("plan '{}' not found", name.trim())));
+        }
+        Ok(())
+    }
+
+    pub fn set_plan_priorities(&self, ordered_plan_names: Vec<String>) -> Result<(), FfiError> {
+        let mut store = Store::open(&self.data_dir)?;
+        store.set_plan_priorities(&ordered_plan_names)?;
+        Ok(())
+    }
+
+    pub fn list_quota_windows(&self) -> Result<Vec<UiQuotaWindow>, FfiError> {
+        let store = Store::open(&self.data_dir)?;
+        let windows = store.list_quota_windows(None, now_ms())?;
+        Ok(windows.into_iter().map(quota_to_ui).collect())
+    }
+
+    pub fn list_daily_usage(&self) -> Result<Vec<UiDailyUsage>, FfiError> {
+        let store = Store::open(&self.data_dir)?;
+        let usage = store.list_daily_usage(now_ms())?;
+        Ok(usage.into_iter().map(daily_usage_to_ui).collect())
+    }
+
+    pub fn list_canonical_models(&self) -> Result<Vec<UiCanonicalModel>, FfiError> {
+        let store = Store::open(&self.data_dir)?;
+        build_canonical_models(&store)
+    }
+
+    pub fn resolve_model_route(
+        &self,
+        model_or_spec: String,
+        via_plan: Option<String>,
+    ) -> Result<String, FfiError> {
+        let store = Store::open(&self.data_dir)?;
+        let spec = store.resolve_model_spec(&model_or_spec, via_plan.as_deref())?;
+        Ok(spec)
+    }
+
     pub fn list_providers(&self) -> Result<Vec<UiProviderConfig>, FfiError> {
         let store = Store::open(&self.data_dir)?;
         let providers = store.list_providers()?;
+        let probes: HashMap<String, PlanProbe> = store
+            .list_plan_probes()?
+            .into_iter()
+            .map(|p| (p.provider.clone(), p))
+            .collect();
         Ok(providers
             .into_iter()
             .map(|p| {
-                let ready = provider_is_ready(&self.data_dir, &p);
-                let local = is_local_url(&p.url);
+                let ready = store.provider_is_ready(&p, &probes);
+                let local = catalog::is_local_url(&p.url);
                 UiProviderConfig {
                     name: p.name,
                     url: p.url,
@@ -745,6 +1131,34 @@ impl ArityClient {
             .collect();
 
         let mut store = Store::open(&self.data_dir)?;
+        let existing = store.get_provider(&name)?;
+        let local = catalog::is_local_url(&url);
+        let (account_id, plan_label, enabled, priority, cost_tier, auth_kind) = match existing {
+            Some(ex) => (
+                ex.account_id,
+                ex.plan_label,
+                ex.enabled,
+                ex.priority,
+                ex.cost_tier,
+                ex.auth_kind,
+            ),
+            None => (
+                String::new(),
+                name.clone(),
+                true,
+                if local { 15 } else { 100 },
+                if local {
+                    CostTier::Local
+                } else {
+                    CostTier::Metered
+                },
+                if needs_key {
+                    AuthKind::ApiKey
+                } else {
+                    AuthKind::None
+                },
+            ),
+        };
         store.upsert_provider(&ProviderConfig {
             name,
             url,
@@ -753,13 +1167,19 @@ impl ArityClient {
             key_name,
             session_header,
             models,
+            account_id,
+            plan_label,
+            enabled,
+            priority,
+            cost_tier,
+            auth_kind,
         })?;
         Ok(())
     }
 
     pub fn list_rate_limits(&self) -> Result<Vec<UiRateLimit>, FfiError> {
         let store = Store::open(&self.data_dir)?;
-        let limits = store.list_rate_limits(None)?;
+        let limits = store.list_quota_windows(None, now_ms())?;
         Ok(limits
             .into_iter()
             .map(|r| UiRateLimit {
@@ -767,7 +1187,7 @@ impl ArityClient {
                 limit_name: r.limit_name,
                 limit_val: r.limit_val,
                 remaining: r.remaining,
-                reset_secs: r.reset_secs,
+                reset_secs: r.seconds_until_reset,
                 observed_ms: r.observed_ms,
             })
             .collect())
@@ -790,8 +1210,17 @@ impl ArityClient {
         secrets::codex_auth::account(&self.data_dir)
     }
 
+    pub fn codex_account_for_slot(&self, slot: String) -> Option<String> {
+        secrets::codex_auth::account_slot(&self.data_dir, slot.trim())
+    }
+
     pub fn codex_login(&self) -> Result<String, FfiError> {
         let who = secrets::codex_auth::login(&self.data_dir)?;
+        Ok(who)
+    }
+
+    pub fn codex_login_slot(&self, slot: String) -> Result<String, FfiError> {
+        let who = secrets::codex_auth::login_slot(&self.data_dir, slot.trim())?;
         Ok(who)
     }
 
@@ -801,6 +1230,11 @@ impl ArityClient {
 
     pub fn codex_logout(&self) -> Result<(), FfiError> {
         secrets::codex_auth::logout(&self.data_dir)?;
+        Ok(())
+    }
+
+    pub fn codex_logout_slot(&self, slot: String) -> Result<(), FfiError> {
+        secrets::codex_auth::logout_slot(&self.data_dir, slot.trim())?;
         Ok(())
     }
 }
@@ -873,29 +1307,404 @@ fn lease_is_live(lease: Option<&LeaseRow>) -> bool {
     lease.is_some_and(|l| l.lease_until_ms > now_ms() && Store::pid_is_alive(l.owner_pid))
 }
 
-fn is_local_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-        .unwrap_or(&lower);
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+
+
+fn quota_to_ui(q: QuotaWindow) -> UiQuotaWindow {
+    UiQuotaWindow {
+        provider: q.provider,
+        limit_name: q.limit_name,
+        limit_val: q.limit_val,
+        remaining: q.remaining,
+        reset_secs: q.reset_secs,
+        seconds_until_reset: q.seconds_until_reset,
+        reset_at_ms: q.reset_at_ms,
+        observed_ms: q.observed_ms,
+        refilled: q.refilled,
+        remaining_fraction: q.remaining_fraction,
+    }
 }
 
-fn provider_is_ready(data_dir: &Path, p: &ProviderConfig) -> bool {
-    if p.name == "codex" {
-        secrets::codex_auth::signed_in(data_dir)
-    } else if p.needs_key {
-        secrets::keys::get(data_dir, &p.key_name).is_some()
-    } else {
-        true
+fn daily_usage_to_ui(u: DailyUsage) -> UiDailyUsage {
+    UiDailyUsage {
+        provider: u.provider,
+        utc_date: u.utc_date,
+        input_tokens: u.input_tokens,
+        cached_tokens: u.cached_tokens,
+        output_tokens: u.output_tokens,
+        total_tokens: u.total_tokens,
+        turns: u.turns,
     }
+}
+
+fn probe_and_persist_plan(store: &mut Store, data_dir: &Path, p: &ProviderConfig, timeout_ms: u64) {
+    if !p.wire.is_supported() {
+        let _ = store.record_plan_probe(
+            &p.name,
+            false,
+            Some("Wire codec planned for 0.0.4"),
+            None,
+        );
+        return;
+    }
+
+    let is_codex = p.auth_kind == AuthKind::CodexOauth || p.name == "codex";
+    let bearer: Option<String> = if is_codex {
+        let slot = if p.key_name.is_empty() {
+            "codex"
+        } else {
+            p.key_name.as_str()
+        };
+        match secrets::codex_auth::access_slot(data_dir, slot) {
+            Ok((tok, _)) => Some(tok),
+            Err(_) => {
+                let _ = store.record_plan_probe(&p.name, false, Some("Not signed in"), None);
+                return;
+            }
+        }
+    } else if p.needs_key || p.auth_kind == AuthKind::ApiKey {
+        match secrets::keys::get(data_dir, &p.key_name) {
+            Some(k) => Some(k),
+            None => {
+                let _ = store.record_plan_probe(&p.name, false, Some("API key not configured"), None);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let Ok(http) = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_millis(timeout_ms))
+        .timeout(Duration::from_millis(timeout_ms))
+        .build()
+    else {
+        let _ = store.record_plan_probe(&p.name, false, Some("HTTP client init failed"), None);
+        return;
+    };
+
+    let endpoint = format!("{}/models", p.url.trim_end_matches('/'));
+    let mut req = http.get(&endpoint);
+    if let Some(tok) = &bearer {
+        req = req.bearer_auth(tok);
+    }
+
+    match req.send() {
+        Ok(resp) if resp.status().is_success() => {
+            let parsed = resp.json::<Value>().ok().and_then(|val| {
+                val.get("data")
+                    .or_else(|| val.get("models"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                item.get("id")
+                                    .or_else(|| item.get("name"))
+                                    .and_then(Value::as_str)
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+            });
+            match parsed {
+                Some(mut models) => {
+                    // Prevent a Free (:free) plan from importing paid model IDs advertised on the same host.
+                    if p.cost_tier == CostTier::Free
+                        && p.models.iter().any(|m| m.to_ascii_lowercase().ends_with(":free"))
+                    {
+                        models.retain(|m| m.to_ascii_lowercase().ends_with(":free"));
+                    }
+                    let _ = store.record_plan_probe(&p.name, true, None, Some(&models));
+                }
+                None => {
+                    let _ = store.record_plan_probe(
+                        &p.name,
+                        false,
+                        Some("Invalid /models JSON response"),
+                        None,
+                    );
+                }
+            }
+        }
+        Ok(resp) => {
+            let msg = format!("HTTP {}", resp.status().as_u16());
+            let _ = store.record_plan_probe(&p.name, false, Some(&msg), None);
+        }
+        Err(err) => {
+            let msg = secrets::keys::redact(&err.to_string(), bearer.as_deref());
+            let _ = store.record_plan_probe(&p.name, false, Some(&msg), None);
+        }
+    }
+}
+
+fn build_account_cards(store: &Store, data_dir: &Path) -> Result<Vec<UiAccountCard>, FfiError> {
+    let now = now_ms();
+    let utc_date = catalog::utc_date_string(now);
+    let accounts = store.list_accounts()?;
+    let providers = store.list_providers()?;
+    let probes: HashMap<String, PlanProbe> = store
+        .list_plan_probes()?
+        .into_iter()
+        .map(|p| (p.provider.clone(), p))
+        .collect();
+    let quotas = store.list_quota_windows(None, now)?;
+    let mut quotas_by_provider: HashMap<String, Vec<UiQuotaWindow>> = HashMap::new();
+    for q in quotas {
+        quotas_by_provider
+            .entry(q.provider.clone())
+            .or_default()
+            .push(quota_to_ui(q));
+    }
+    let daily_by_provider: HashMap<String, UiDailyUsage> = store
+        .list_daily_usage(now)?
+        .into_iter()
+        .map(|d| (d.provider.clone(), daily_usage_to_ui(d)))
+        .collect();
+    let plan_models = store.list_plan_models(None)?;
+    let mut discovered_by_provider: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_models_by_provider: HashMap<String, HashSet<String>> = HashMap::new();
+    for pm in plan_models {
+        all_models_by_provider
+            .entry(pm.provider.clone())
+            .or_default()
+            .insert(pm.wire_model_id.clone());
+        if pm.source == "discovered" || pm.discovered_ms.is_some() {
+            discovered_by_provider
+                .entry(pm.provider.clone())
+                .or_default()
+                .push(pm.wire_model_id);
+        }
+    }
+
+    let mut providers_by_account: HashMap<String, Vec<ProviderConfig>> = HashMap::new();
+    for p in providers {
+        providers_by_account
+            .entry(p.account_id.clone())
+            .or_default()
+            .push(p);
+    }
+
+    let mut cards = Vec::with_capacity(accounts.len());
+    for acc in accounts {
+        let (auth_configured, auth_identity) = match acc.auth_kind {
+            AuthKind::CodexOauth => {
+                let who = secrets::codex_auth::account_slot(data_dir, &acc.secret_slot);
+                (who.is_some(), who)
+            }
+            AuthKind::ApiKey => (
+                secrets::keys::get(data_dir, &acc.secret_slot).is_some(),
+                None,
+            ),
+            AuthKind::None => (true, None),
+        };
+
+        let mut child_plans = providers_by_account
+            .remove(&acc.account_id)
+            .unwrap_or_default();
+        child_plans.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.name.cmp(&b.name)));
+
+        let mut ui_plans = Vec::with_capacity(child_plans.len());
+        let mut reachable_models: HashSet<String> = HashSet::new();
+        let mut any_ready = false;
+        let mut acc_reachable: Option<bool> = None;
+        let mut acc_last_checked: Option<i64> = None;
+        let mut acc_last_error: Option<String> = None;
+
+        for p in child_plans {
+            let ready = store.provider_is_ready(&p, &probes);
+            let local = catalog::is_local_url(&p.url);
+            let probe = probes.get(&p.name);
+            let reachable = probe.map(|pr| pr.reachable);
+            let last_checked_ms = probe.map(|pr| pr.last_checked_ms);
+            let last_error = probe.and_then(|pr| pr.last_error.clone());
+
+            if ready {
+                any_ready = true;
+                if let Some(set) = all_models_by_provider.get(&p.name) {
+                    for m in set {
+                        reachable_models.insert(m.clone());
+                    }
+                }
+                for m in &p.models {
+                    if !m.trim().is_empty() {
+                        reachable_models.insert(m.clone());
+                    }
+                }
+            }
+            if let Some(r) = reachable {
+                acc_reachable = Some(acc_reachable.unwrap_or(false) || r);
+            }
+            if let Some(ts) = last_checked_ms {
+                acc_last_checked = Some(acc_last_checked.map_or(ts, |prev| prev.max(ts)));
+            }
+            if acc_last_error.is_none() && last_error.is_some() {
+                acc_last_error = last_error.clone();
+            }
+
+            let daily_usage = daily_by_provider
+                .get(&p.name)
+                .cloned()
+                .unwrap_or_else(|| UiDailyUsage {
+                    provider: p.name.clone(),
+                    utc_date: utc_date.clone(),
+                    input_tokens: 0,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    total_tokens: 0,
+                    turns: 0,
+                });
+
+            ui_plans.push(UiPlanInfo {
+                name: p.name.clone(),
+                account_id: acc.account_id.clone(),
+                account_label: acc.label.clone(),
+                plan_label: p.plan_label.clone(),
+                url: p.url.clone(),
+                wire: p.wire.as_str().to_string(),
+                wire_supported: p.wire.is_supported(),
+                needs_key: p.needs_key,
+                key_name: p.key_name.clone(),
+                session_header: p.session_header.clone(),
+                models: p.models.clone(),
+                discovered_models: discovered_by_provider
+                    .get(&p.name)
+                    .cloned()
+                    .unwrap_or_default(),
+                enabled: p.enabled,
+                priority: p.priority,
+                cost_tier: p.cost_tier.as_str().to_string(),
+                auth_kind: p.auth_kind.as_str().to_string(),
+                ready,
+                local,
+                reachable,
+                last_checked_ms,
+                last_error,
+                quota_windows: quotas_by_provider.remove(&p.name).unwrap_or_default(),
+                daily_usage,
+            });
+        }
+
+        cards.push(UiAccountCard {
+            account_id: acc.account_id,
+            vendor: acc.vendor,
+            label: acc.label,
+            auth_kind: acc.auth_kind.as_str().to_string(),
+            secret_slot: acc.secret_slot,
+            auth_configured,
+            auth_identity,
+            ready: any_ready,
+            reachable: acc_reachable,
+            reachable_model_count: reachable_models.len().try_into().unwrap_or(u32::MAX),
+            last_checked_ms: acc_last_checked,
+            last_error: acc_last_error,
+            plans: ui_plans,
+        });
+    }
+
+    Ok(cards)
+}
+
+fn build_canonical_models(store: &Store) -> Result<Vec<UiCanonicalModel>, FfiError> {
+    let accounts: HashMap<String, AccountConfig> = store
+        .list_accounts()?
+        .into_iter()
+        .map(|a| (a.account_id.clone(), a))
+        .collect();
+    let providers: HashMap<String, ProviderConfig> = store
+        .list_providers()?
+        .into_iter()
+        .map(|p| (p.name.clone(), p))
+        .collect();
+    let probes: HashMap<String, PlanProbe> = store
+        .list_plan_probes()?
+        .into_iter()
+        .map(|p| (p.provider.clone(), p))
+        .collect();
+    let canonical_rows: HashMap<String, crate::types::CanonicalModelRow> = store
+        .list_canonical_models()?
+        .into_iter()
+        .map(|c| (c.canonical_id.clone(), c))
+        .collect();
+    let plan_models = store.list_plan_models(None)?;
+
+    let mut routes_by_canonical: BTreeMap<String, Vec<UiModelRoute>> = BTreeMap::new();
+    let mut seen_pair: HashSet<(String, String)> = HashSet::new();
+
+    for pm in plan_models {
+        let Some(p) = providers.get(&pm.provider) else {
+            continue;
+        };
+        if !p.enabled || store.provider_is_hidden_oauth(p) {
+            continue;
+        }
+        // One route per (canonical_id, provider), preferring discovered over configured (list_plan_models orders discovered first).
+        if !seen_pair.insert((pm.canonical_id.clone(), p.name.clone())) {
+            continue;
+        }
+        let ready = store.provider_is_ready(p, &probes);
+        let local = catalog::is_local_url(&p.url);
+        let account_label = accounts
+            .get(&p.account_id)
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| p.name.clone());
+        routes_by_canonical
+            .entry(pm.canonical_id.clone())
+            .or_default()
+            .push(UiModelRoute {
+                spec: format!("{}:{}", p.name, pm.wire_model_id),
+                provider: p.name.clone(),
+                account_id: p.account_id.clone(),
+                account_label,
+                plan_label: p.plan_label.clone(),
+                wire_model_id: pm.wire_model_id,
+                wire: p.wire.as_str().to_string(),
+                wire_supported: p.wire.is_supported(),
+                cost_tier: p.cost_tier.as_str().to_string(),
+                priority: p.priority,
+                ready,
+                local,
+            });
+    }
+
+    let mut out = Vec::new();
+    for (canonical_id, mut routes) in routes_by_canonical {
+        routes.sort_by(|a, b| {
+            b.ready
+                .cmp(&a.ready)
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.provider.cmp(&b.provider))
+        });
+        let Some(top) = routes.first().cloned() else {
+            continue;
+        };
+        let meta = canonical_rows
+            .get(&canonical_id)
+            .cloned()
+            .unwrap_or_else(|| catalog::canonicalize_wire_model(&top.wire_model_id));
+        let ready_route_count = routes.iter().filter(|r| r.ready).count() as u32;
+        out.push(UiCanonicalModel {
+            canonical_id: meta.canonical_id,
+            display_name: meta.display_name,
+            family: meta.family,
+            benchmark_rank: meta.benchmark_rank,
+            default_spec: top.spec,
+            default_plan: top.provider,
+            default_plan_label: top.plan_label,
+            ready: ready_route_count > 0,
+            local: top.local,
+            ready_route_count,
+            routes,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.ready
+            .cmp(&a.ready)
+            .then_with(|| a.benchmark_rank.cmp(&b.benchmark_rank))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    Ok(out)
 }
 
 fn random_req_id() -> String {
@@ -1429,5 +2238,226 @@ mod tests {
         assert!(models.iter().any(|m| m.spec == "local-test:local-model-live" && m.local && m.ready));
         assert!(models.iter().any(|m| m.spec == "local-test:fallback-model"));
         assert!(models.iter().any(|m| m.spec == "openai:gpt-4.1" && m.ready && !m.local));
+
+        // Offline mlx is NOT hardcoded ready.
+        let accounts = client.list_accounts().unwrap();
+        let this_mac = accounts.iter().find(|a| a.account_id == "this-mac").unwrap();
+        let mlx = this_mac.plans.iter().find(|p| p.name == "mlx").unwrap();
+        assert!(!mlx.ready);
+
+        // Signed-out codex OAuth plan is hidden from model pickers.
+        let canonical = client.list_canonical_models().unwrap();
+        assert!(!canonical.iter().any(|c| c.canonical_id == "gpt-6.2-sol"));
+
+        // Overlapping gpt-4.1 on openai (prio 60) and openai-chat (prio 70) collapses into 1 canonical model.
+        let gpt41 = canonical.iter().find(|c| c.canonical_id == "gpt-4.1").unwrap();
+        assert_eq!(gpt41.ready_route_count, 2);
+        assert_eq!(gpt41.default_spec, "openai:gpt-4.1");
+
+        // Reordering global priority flips default route to openai-chat.
+        client
+            .set_plan_priorities(vec!["openai-chat".into(), "openai".into()])
+            .unwrap();
+        let canonical2 = client.list_canonical_models().unwrap();
+        let gpt41_after = canonical2.iter().find(|c| c.canonical_id == "gpt-4.1").unwrap();
+        assert_eq!(gpt41_after.default_spec, "openai-chat:gpt-4.1");
+        assert_eq!(
+            client
+                .resolve_model_route("gpt-4.1".into(), Some("openai".into()))
+                .unwrap(),
+            "openai:gpt-4.1"
+        );
+
+        // Discovered local models persist in SQLite across a fresh ArityClient restart, with no JSON sidecars.
+        drop(client);
+        let client2 = ArityClient::new(
+            Some(data.0.to_string_lossy().into_owned()),
+            Some("/usr/bin/true".into()),
+        )
+        .unwrap();
+        let models_after_restart = client2.available_models().unwrap();
+        assert!(
+            models_after_restart
+                .iter()
+                .any(|m| m.spec == "local-test:local-model-live" && m.local && m.ready)
+        );
+
+        // Verify zero unlocked JSON sidecars beside arity.db (only keys.json / codex-auth*.json allowed).
+        for entry in fs::read_dir(&data.0).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.ends_with(".json") {
+                assert!(
+                    name == "keys.json" || name.starts_with("codex-auth"),
+                    "unexpected json sidecar: {name}"
+                );
+            }
+        }
+
+        // Multi-instance Codex OAuth account gets isolated codex-auth-<slot>.json and shows up once signed in.
+        let work_card = client2
+            .add_account_with_plan(
+                "openai".into(),
+                "OpenAI (Work)".into(),
+                "codex_oauth".into(),
+                Some("work".into()),
+                Some("codex-work".into()),
+                Some("ChatGPT Business".into()),
+                None,
+                None,
+                None,
+                vec!["gpt-6.2-sol".into()],
+            )
+            .unwrap();
+        assert_eq!(work_card.secret_slot, "work");
+        assert!(!work_card.ready);
+
+        // Write isolated work OAuth token and verify gpt-6.2-sol now appears routed via codex-work
+        // while default codex remains hidden.
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        let claims = B64.encode(
+            json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "acct_work_42" } })
+                .to_string(),
+        );
+        let jwt = format!("h.{claims}.s");
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        fs::write(
+            data.0.join("codex-auth-work.json"),
+            json!({
+                "client_id": "oaiapp_work",
+                "host_id": "urn:uuid:work",
+                "email": "work@acme.com",
+                "access_token": jwt,
+                "refresh_token": "rt_work",
+                "expires_at": future
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let canonical3 = client2.list_canonical_models().unwrap();
+        let sol = canonical3.iter().find(|c| c.canonical_id == "gpt-6.2-sol").unwrap();
+        assert_eq!(sol.ready_route_count, 1);
+        assert_eq!(sol.default_spec, "codex-work:gpt-6.2-sol");
+
+        // Disable plan hides it from picker; delete_plan and delete_account work cleanly.
+        client2.set_plan_enabled("codex-work".into(), false).unwrap();
+        let canonical4 = client2.list_canonical_models().unwrap();
+        assert!(!canonical4.iter().any(|c| c.canonical_id == "gpt-6.2-sol"));
+
+        client2.delete_account(work_card.account_id).unwrap();
+        assert!(!data.0.join("codex-auth-work.json").exists());
+
+        // Deleting a nonexistent account fails cleanly.
+        assert!(client2.delete_account("does-not-exist".into()).is_err());
+
+        // Two Codex OAuth accounts with identical label get distinct secret slots (never collide).
+        let w1 = client2
+            .add_account_with_plan(
+                "openai".into(),
+                "Work".into(),
+                "codex_oauth".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+        let w2 = client2
+            .add_account_with_plan(
+                "openai".into(),
+                "Work".into(),
+                "codex_oauth".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![],
+            )
+            .unwrap();
+        assert_ne!(w1.secret_slot, w2.secret_slot);
+        // Explicit colliding OAuth slot is rejected.
+        assert!(
+            client2
+                .add_account_with_plan(
+                    "openai".into(),
+                    "Work 3".into(),
+                    "codex_oauth".into(),
+                    Some(w1.secret_slot.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    vec![],
+                )
+                .is_err()
+        );
+
+        // No-auth account labeled "OpenAI" gets empty secret_slot and never leaks openai API key.
+        let local_oai = client2
+            .add_account_with_plan(
+                "custom".into(),
+                "OpenAI".into(),
+                "none".into(),
+                None,
+                None,
+                None,
+                Some("http://127.0.0.1:9998/v1".into()),
+                Some("chat_completions".into()),
+                Some("local".into()),
+                vec!["local-m".into()],
+            )
+            .unwrap();
+        assert!(local_oai.secret_slot.is_empty());
+        let resolved_local = crate::codec::resolve_model(
+            &format!("{}:local-m", local_oai.plans[0].name),
+            &data.0,
+            &Store::open(&data.0).unwrap().list_providers().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved_local.bearer_token, None);
+
+        // Disabled plan is rejected by resolve_model.
+        client2.set_plan_enabled("openai-chat".into(), false).unwrap();
+        assert!(
+            crate::codec::resolve_model(
+                "openai-chat:gpt-4.1",
+                &data.0,
+                &Store::open(&data.0).unwrap().list_providers().unwrap(),
+            )
+            .is_err()
+        );
+
+        // Deleting an API-key account removes its unshared key from keys.json.
+        let promo = client2
+            .add_account_with_plan(
+                "openai".into(),
+                "Promo Key".into(),
+                "api_key".into(),
+                Some("promo-slot".into()),
+                None,
+                None,
+                None,
+                None,
+                Some("promo".into()),
+                vec!["gpt-4.1".into()],
+            )
+            .unwrap();
+        client2
+            .set_key("promo-slot".into(), "sk-promo-123".into())
+            .unwrap();
+        assert!(client2.has_key("promo-slot".into()));
+        client2.delete_account(promo.account_id).unwrap();
+        assert!(!client2.has_key("promo-slot".into()));
     }
 }

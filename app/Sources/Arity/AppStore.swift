@@ -28,11 +28,13 @@ final class AppStore {
     }
     var selectedDetail: UiThreadDetail?
 
+    var accounts: [UiAccountCard] = []
+    var canonicalModels: [UiCanonicalModel] = []
     var models: [UiModelOption] = []
-    var providers: [UiProviderConfig] = []
-    var rateLimits: [UiRateLimit] = []
-    var codexAccount: String?
-    var signingInCodex = false
+    var quotaWindows: [UiQuotaWindow] = []
+    var dailyUsage: [UiDailyUsage] = []
+    var signingInAccountId: String?
+    var refreshingAccountIds: Set<String> = []
     var replayCheckResult: UiReplayCheck?
 
     // Composer & per-thread drafts
@@ -107,14 +109,66 @@ final class AppStore {
         return selectedSummary?.model ?? defaultModelSpec
     }
 
+    var hasAnyReadyModel: Bool {
+        canonicalModels.contains(where: { $0.ready })
+    }
+
+    var allPlansOrdered: [UiPlanInfo] {
+        accounts
+            .flatMap(\.plans)
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority {
+                    return lhs.priority < rhs.priority
+                }
+                return lhs.name < rhs.name
+            }
+    }
+
+    var allEnabledPlans: [UiPlanInfo] {
+        allPlansOrdered.filter(\.enabled)
+    }
+
     var defaultModelSpec: String {
-        if let readyLocal = models.first(where: { $0.local && $0.ready }) {
-            return readyLocal.spec
+        if let readyLocal = canonicalModels.first(where: { $0.ready && $0.local }) {
+            return readyLocal.defaultSpec
         }
-        if let ready = models.first(where: { $0.ready }) {
-            return ready.spec
+        if let ready = canonicalModels.first(where: { $0.ready }) {
+            return ready.defaultSpec
+        }
+        if let first = canonicalModels.first {
+            return first.defaultSpec
         }
         return models.first?.spec ?? lastUsedModel
+    }
+
+    func canonicalModel(forSpec spec: String) -> UiCanonicalModel? {
+        if let exact = canonicalModels.first(where: { m in
+            m.routes.contains(where: { $0.spec == spec })
+        }) {
+            return exact
+        }
+        guard let colon = spec.firstIndex(of: ":") else { return nil }
+        let rawModel = String(spec[spec.index(after: colon)...]).lowercased()
+        return canonicalModels.first(where: { m in
+            m.canonicalId == rawModel
+                || m.routes.contains(where: { $0.wireModelId.lowercased() == rawModel })
+        })
+    }
+
+    func route(forSpec spec: String) -> UiModelRoute? {
+        for m in canonicalModels {
+            if let r = m.routes.first(where: { $0.spec == spec }) {
+                return r
+            }
+        }
+        return nil
+    }
+
+    func displayModelLabel(forSpec spec: String) -> String {
+        if let cm = canonicalModel(forSpec: spec) {
+            return cm.displayName
+        }
+        return shortModelName(spec)
     }
 
     var draftForSelectedThread: String {
@@ -139,20 +193,23 @@ final class AppStore {
 
     private func loadInitialData() async {
         guard let client else { return }
-        let snapshot = await Task.detached(priority: .userInitiated) { () -> ([UiThreadSummary], [UiModelOption], [UiProviderConfig], [UiRateLimit], String?) in
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            () -> ([UiThreadSummary], [UiAccountCard], [UiCanonicalModel], [UiModelOption], [UiQuotaWindow], [UiDailyUsage]) in
             let threads = (try? client.listThreads()) ?? []
+            let accounts = (try? client.listAccounts()) ?? []
+            let canonical = (try? client.listCanonicalModels()) ?? []
             let models = (try? client.availableModels()) ?? []
-            let providers = (try? client.listProviders()) ?? []
-            let limits = (try? client.listRateLimits()) ?? []
-            let codex = client.codexAccount()
-            return (threads, models, providers, limits, codex)
+            let quotas = (try? client.listQuotaWindows()) ?? []
+            let daily = (try? client.listDailyUsage()) ?? []
+            return (threads, accounts, canonical, models, quotas, daily)
         }.value
 
         self.threads = snapshot.0
-        self.models = snapshot.1
-        self.providers = snapshot.2
-        self.rateLimits = snapshot.3
-        self.codexAccount = snapshot.4
+        self.accounts = snapshot.1
+        self.canonicalModels = snapshot.2
+        self.models = snapshot.3
+        self.quotaWindows = snapshot.4
+        self.dailyUsage = snapshot.5
 
         if self.selectedThreadId == nil, let first = self.threads.first {
             self.selectedThreadId = first.id
@@ -161,12 +218,19 @@ final class AppStore {
             await refreshSelectedDetail(threadId: sel)
         }
 
-        // Probe local /v1/models asynchronously with 800ms timeout so UI opens instantly.
-        Task.detached(priority: .utility) { [weak self] in
-            guard let refreshed = try? client.refreshLocalModels() else { return }
-            await MainActor.run {
-                self?.models = refreshed
-            }
+        // Probe local /v1/models asynchronously with 800ms timeout and persist to SQLite.
+        Task { [weak self] in
+            let res = await Task.detached(priority: .utility) {
+                () -> ([UiModelOption], [UiAccountCard], [UiCanonicalModel])? in
+                guard let refreshed = try? client.refreshLocalModels() else { return nil }
+                let accounts = (try? client.listAccounts()) ?? []
+                let canonical = (try? client.listCanonicalModels()) ?? []
+                return (refreshed, accounts, canonical)
+            }.value
+            guard let self, let res else { return }
+            self.models = res.0
+            self.accounts = res.1
+            self.canonicalModels = res.2
         }
     }
 
@@ -421,17 +485,20 @@ final class AppStore {
 
     func refreshSettingsData() async {
         guard let client else { return }
-        let res = await Task.detached(priority: .userInitiated) { () -> ([UiProviderConfig], [UiModelOption], [UiRateLimit], String?) in
-            let providers = (try? client.listProviders()) ?? []
+        let res = await Task.detached(priority: .userInitiated) {
+            () -> ([UiAccountCard], [UiCanonicalModel], [UiModelOption], [UiQuotaWindow], [UiDailyUsage]) in
+            let accounts = (try? client.listAccounts()) ?? []
+            let canonical = (try? client.listCanonicalModels()) ?? []
             let models = (try? client.availableModels()) ?? []
-            let limits = (try? client.listRateLimits()) ?? []
-            let codex = client.codexAccount()
-            return (providers, models, limits, codex)
+            let quotas = (try? client.listQuotaWindows()) ?? []
+            let daily = (try? client.listDailyUsage()) ?? []
+            return (accounts, canonical, models, quotas, daily)
         }.value
-        self.providers = res.0
-        self.models = res.1
-        self.rateLimits = res.2
-        self.codexAccount = res.3
+        self.accounts = res.0
+        self.canonicalModels = res.1
+        self.models = res.2
+        self.quotaWindows = res.3
+        self.dailyUsage = res.4
     }
 
     func refreshLocalModels() async {
@@ -441,6 +508,20 @@ final class AppStore {
                 try client.refreshLocalModels()
             }.value
             self.models = refreshed
+            await self.refreshSettingsData()
+        } catch {
+            self.errorBanner = error.localizedDescription
+        }
+    }
+
+    func refreshAccountModels(accountId: String) async {
+        guard let client else { return }
+        refreshingAccountIds.insert(accountId)
+        defer { refreshingAccountIds.remove(accountId) }
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try client.refreshAccountModels(accountId: accountId)
+            }.value
             await self.refreshSettingsData()
         } catch {
             self.errorBanner = error.localizedDescription
@@ -463,25 +544,31 @@ final class AppStore {
         }
     }
 
-    func upsertProvider(
-        name: String,
-        url: String,
-        wire: String,
-        needsKey: Bool,
-        keyName: String,
-        sessionHeader: String?,
+    func addAccountWithPlan(
+        vendor: String,
+        label: String,
+        authKind: String,
+        secretSlot: String?,
+        planName: String?,
+        planLabel: String?,
+        url: String?,
+        wire: String?,
+        costTier: String?,
         models: [String]
     ) async -> Bool {
         guard let client else { return false }
         do {
-            try await Task.detached(priority: .userInitiated) {
-                try client.upsertProvider(
-                    name: name,
+            _ = try await Task.detached(priority: .userInitiated) {
+                try client.addAccountWithPlan(
+                    vendor: vendor,
+                    label: label,
+                    authKind: authKind,
+                    secretSlot: secretSlot,
+                    planName: planName,
+                    planLabel: planLabel,
                     url: url,
                     wire: wire,
-                    needsKey: needsKey,
-                    keyName: keyName,
-                    sessionHeader: sessionHeader,
+                    costTier: costTier,
                     models: models
                 )
             }.value
@@ -493,21 +580,122 @@ final class AppStore {
         }
     }
 
-    func signInCodex() {
-        guard let client, !signingInCodex else { return }
-        signingInCodex = true
+    func renameAccount(accountId: String, newLabel: String) async -> Bool {
+        guard let client else { return false }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try client.renameAccount(accountId: accountId, newLabel: newLabel)
+            }.value
+            await self.refreshSettingsData()
+            return true
+        } catch {
+            self.errorBanner = error.localizedDescription
+            return false
+        }
+    }
+
+    func deleteAccount(accountId: String) async {
+        guard let client else { return }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try client.deleteAccount(accountId: accountId)
+            }.value
+            await self.refreshSettingsData()
+        } catch {
+            self.errorBanner = error.localizedDescription
+        }
+    }
+
+    func upsertPlan(
+        name: String,
+        accountId: String,
+        planLabel: String,
+        url: String,
+        wire: String,
+        needsKey: Bool,
+        keyName: String,
+        sessionHeader: String?,
+        models: [String],
+        enabled: Bool,
+        priority: Int32,
+        costTier: String
+    ) async -> Bool {
+        guard let client else { return false }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try client.upsertPlan(
+                    name: name,
+                    accountId: accountId,
+                    planLabel: planLabel,
+                    url: url,
+                    wire: wire,
+                    needsKey: needsKey,
+                    keyName: keyName,
+                    sessionHeader: sessionHeader,
+                    models: models,
+                    enabled: enabled,
+                    priority: priority,
+                    costTier: costTier
+                )
+            }.value
+            await self.refreshSettingsData()
+            return true
+        } catch {
+            self.errorBanner = error.localizedDescription
+            return false
+        }
+    }
+
+    func setPlanEnabled(name: String, enabled: Bool) async {
+        guard let client else { return }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try client.setPlanEnabled(name: name, enabled: enabled)
+            }.value
+            await self.refreshSettingsData()
+        } catch {
+            self.errorBanner = error.localizedDescription
+        }
+    }
+
+    func deletePlan(name: String) async {
+        guard let client else { return }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try client.deletePlan(name: name)
+            }.value
+            await self.refreshSettingsData()
+        } catch {
+            self.errorBanner = error.localizedDescription
+        }
+    }
+
+    func setPlanPriorities(orderedPlanNames: [String]) async {
+        guard let client else { return }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try client.setPlanPriorities(orderedPlanNames: orderedPlanNames)
+            }.value
+            await self.refreshSettingsData()
+        } catch {
+            self.errorBanner = error.localizedDescription
+        }
+    }
+
+    func signInCodex(accountId: String, slot: String) {
+        guard let client, signingInAccountId == nil else { return }
+        signingInAccountId = accountId
         errorBanner = nil
         Task {
             do {
-                let who = try await Task.detached(priority: .userInitiated) {
-                    try client.codexLogin()
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try client.codexLoginSlot(slot: slot)
                 }.value
-                self.codexAccount = who
                 await self.refreshSettingsData()
             } catch {
                 self.errorBanner = error.localizedDescription
             }
-            self.signingInCodex = false
+            self.signingInAccountId = nil
         }
     }
 
@@ -515,13 +703,12 @@ final class AppStore {
         client?.codexCancelLogin()
     }
 
-    func signOutCodex() async {
+    func signOutCodex(slot: String) async {
         guard let client else { return }
         do {
             try await Task.detached(priority: .userInitiated) {
-                try client.codexLogout()
+                try client.codexLogoutSlot(slot: slot)
             }.value
-            self.codexAccount = nil
             await self.refreshSettingsData()
         } catch {
             self.errorBanner = error.localizedDescription
@@ -567,4 +754,28 @@ func relativeTimestamp(_ ms: Int64) -> String {
     guard ms > 0 else { return "" }
     let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
     return date.formatted(.relative(presentation: .named))
+}
+
+func formatTokenCount(_ count: UInt64) -> String {
+    if count >= 1_000_000 {
+        return String(format: "%.1fM", Double(count) / 1_000_000.0)
+    }
+    if count >= 1_000 {
+        return String(format: "%.1fk", Double(count) / 1_000.0)
+    }
+    return "\(count)"
+}
+
+func formatCountdown(_ seconds: UInt64) -> String {
+    if seconds >= 3600 {
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        return "\(h)h \(m)m"
+    }
+    if seconds >= 60 {
+        let m = seconds / 60
+        let s = seconds % 60
+        return "\(m)m \(s)s"
+    }
+    return "\(seconds)s"
 }
