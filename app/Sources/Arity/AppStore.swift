@@ -122,7 +122,7 @@ final class AppStore {
         if let entry = routeCatalog.first(where: { $0.routes.contains { $0.endpoints.contains { $0.spec == spec } } }) {
             return entry.modelId
         }
-        return spec.split(separator: ":", maxSplits: 1).last.map(String.init) ?? spec
+        return canonicalModelId(wire: spec.split(separator: ":", maxSplits: 1).last.map(String.init) ?? spec)
     }
 
     /// Plans, order, labels and meters come from Rust; this store only holds the latest copy.

@@ -408,21 +408,8 @@ impl Catalog<'_> {
         let configs: HashMap<&str, &ProviderConfig> =
             self.providers.iter().map(|p| (p.name.as_str(), p)).collect();
         let mut prefs: HashMap<String, (usize, bool)> = HashMap::new();
-        let saved: Vec<(String, bool)> = if self.preferences.iter().any(|p| p.model_id == model) {
-            self.preferences.iter().filter(|p| p.model_id == model).map(|p| (p.provider.clone(), p.enabled)).collect()
-        } else {
-            // Rows saved before folding sit under a wire id; a plan key there names that wire's route.
-            self.preferences
-                .iter()
-                .filter(|p| canonical_model(&p.model_id) == model)
-                .map(|p| match p.provider.starts_with(":plan:") {
-                    true => (format!("{}:{}", p.provider, p.model_id), p.enabled),
-                    false => (p.provider.clone(), p.enabled),
-                })
-                .collect()
-        };
-        for (rank, (provider, enabled)) in saved.into_iter().enumerate() {
-            prefs.entry(provider).or_insert((rank, enabled));
+        for (rank, pref) in saved_rows(model, self.preferences).into_iter().enumerate() {
+            prefs.entry(pref.provider).or_insert((rank, pref.enabled));
         }
         let rank_of = |key: &str| prefs.get(key).map_or(usize::MAX, |p| p.0);
 
@@ -653,6 +640,25 @@ impl Catalog<'_> {
     }
 }
 
+/// The rows that apply to canonical `model`, rewritten under it. Rows saved before folding sit
+/// under a wire id and apply until the model has rows of its own; a plan key there names that
+/// wire's route.
+fn saved_rows(model: &str, preferences: &[RoutePreference]) -> Vec<RoutePreference> {
+    let own = preferences.iter().any(|p| p.model_id == model);
+    preferences
+        .iter()
+        .filter(|p| if own { p.model_id == model } else { canonical_model(&p.model_id) == model })
+        .map(|p| RoutePreference {
+            model_id: model.to_string(),
+            provider: match p.model_id != model && p.provider.starts_with(":plan:") {
+                true => format!("{}:{}", p.provider, p.model_id),
+                false => p.provider.clone(),
+            },
+            enabled: p.enabled,
+        })
+        .collect()
+}
+
 /// Preference rows for `model` once its routes take the order of `ordered`, with `toggled`
 /// (a preference key) flipped and `preferred_wire` (a spec) moved first within its route.
 /// Rows for routes not shown, such as an unconfigured provider, are kept after these.
@@ -691,10 +697,9 @@ pub fn ordered_preferences(
             push(&provider, enabled(route));
         }
     }
-    let hidden: Vec<RoutePreference> = existing
-        .iter()
-        .filter(|p| p.model_id == model && !saved.iter().any(|s| s.provider == p.provider))
-        .cloned()
+    let hidden: Vec<RoutePreference> = saved_rows(model, existing)
+        .into_iter()
+        .filter(|p| !saved.iter().any(|s| s.provider == p.provider))
         .collect();
     saved.extend(hidden);
     saved
@@ -932,6 +937,13 @@ mod tests {
         // Once rows exist under the canonical id, only those apply.
         let entry = catalog(&providers, &models, &legacy).model("kimi-k3");
         assert!(entry.routes.iter().all(|r| r.enabled));
+
+        // The first save under the canonical id carries legacy rows for routes it does not list.
+        let shown = catalog(&providers, &models[1..], &legacy[..1]).routes("kimi-k3");
+        let saved = ordered_preferences("kimi-k3", &shown, None, None, &legacy[..1]);
+        assert!(saved.contains(&pref("kimi-k3", &format!("{zen}:moonshotai/Kimi-K3"), false)));
+        let entry = catalog(&providers, &models, &saved).model("kimi-k3");
+        assert!(!entry.routes.iter().find(|r| r.title == "OpenCode Zen").unwrap().enabled);
     }
 
     #[test]

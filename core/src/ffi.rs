@@ -176,6 +176,12 @@ pub struct UiRateLimit {
     pub observed_ms: i64,
 }
 
+/// The catalog model a wire model id belongs to (see `catalog::canonical_model`).
+#[uniffi::export]
+pub fn canonical_model_id(wire: String) -> String {
+    catalog::canonical_model(&wire)
+}
+
 #[derive(uniffi::Object)]
 pub struct ArityClient {
     data_dir: PathBuf,
