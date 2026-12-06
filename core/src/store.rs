@@ -333,6 +333,10 @@ impl Store {
     }
 
     pub fn upsert_provider(&mut self, p: &ProviderConfig) -> Result<(), StoreError> {
+        // Route preference keys start with a colon and share a column with provider names.
+        if p.name.starts_with(':') {
+            return Err(StoreError::ProtocolViolation(format!("provider name '{}' must not start with ':'", p.name)));
+        }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upsert_provider_tx(&tx, p)?;
         tx.commit()?;
@@ -1467,6 +1471,9 @@ mod tests {
     #[test]
     fn route_order_and_opt_out_survive_reopen_and_failed_replacement() {
         let (dir, mut store) = temp_store();
+        let mut colon = store.get_provider("openai").unwrap().unwrap();
+        colon.name = ":plan:x".into();
+        assert!(store.upsert_provider(&colon).is_err());
         let route = |model: &str, provider: &str, enabled| RoutePreference {
             model_id: model.into(), provider: provider.into(), enabled,
         };
