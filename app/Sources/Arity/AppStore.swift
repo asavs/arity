@@ -140,17 +140,11 @@ final class AppStore {
     }
 
     func allowanceValue(_ route: UiPlanRoute, scope: String) -> String {
-        allowanceSettings.first { $0.account == route.planId && $0.scope == scope }?.value ?? ""
+        allowanceValue(planId: route.planId, scope: scope)
     }
 
     func setAllowance(_ route: UiPlanRoute, scope: String, value: String) {
-        guard let client else { return }
-        let setting = AllowanceSetting(account: route.planId, scope: scope, value: value)
-        do {
-            try client.setAllowance(setting: setting, requestId: UUID().uuidString)
-            reloadRoutes()
-            routeSaveError = nil
-        } catch { routeSaveError = error.localizedDescription }
+        setAllowance(planId: route.planId, scope: scope, value: value)
     }
 
     func isEnabled(_ option: UiModelOption) -> Bool {
