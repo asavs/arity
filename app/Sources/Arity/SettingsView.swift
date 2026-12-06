@@ -136,11 +136,19 @@ private struct AccountCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(account.connected ? Color.green : Color.secondary.opacity(0.35))
-                    .frame(width: 8, height: 8)
-                Text(account.id).font(.headline)
-                Spacer()
+                Button(action: onSelect) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(account.connected ? Color.green : Color.secondary.opacity(0.35))
+                            .frame(width: 8, height: 8)
+                        Text(account.id).font(.headline)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(account.id) account")
+                .accessibilityHint(selected ? "Shows all models" : "Shows only models this account serves")
                 pill
                 if !open {
                     Button("Connect") { expanded = true }
@@ -151,10 +159,6 @@ private struct AccountCard: View {
                         .controlSize(.small)
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onSelect)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityLabel("\(account.id) account")
 
             if open {
                 ForEach(account.plans) { plan in
@@ -404,24 +408,26 @@ private struct ModelsColumn: View {
     private func row(_ entry: UiModelRoutes, ready: Bool) -> some View {
         let selected = selectedModel == entry.modelId
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(entry.modelId).fontWeight(selected ? .semibold : .regular)
-                Spacer()
-                Text(ready ? store.routeSummary(entry) : store.unavailableReason(entry))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(selected ? 90 : 0))
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
+            Button {
                 withAnimation(.easeOut(duration: 0.15)) { selectedModel = selected ? nil : entry.modelId }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(entry.modelId).fontWeight(selected ? .semibold : .regular)
+                    Spacer()
+                    Text(ready ? store.routeSummary(entry) : store.unavailableReason(entry))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(selected ? 90 : 0))
+                }
+                .contentShape(Rectangle())
             }
-            .accessibilityAddTraits(.isButton)
+            .buttonStyle(.plain)
             .accessibilityLabel(entry.modelId)
+            .accessibilityValue(selected ? "Expanded" : "Collapsed")
             if selected {
                 RouteOrderList(model: entry.modelId)
             }

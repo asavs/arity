@@ -103,3 +103,29 @@ import Testing
     #expect(store.rank(of: "OpenAI", for: "gpt-4.1") == .off)
     #expect(store.rank(of: "router", for: "gpt-4.1") == .rank(1))
 }
+
+@MainActor
+@Test func accountMetersShowSharedWindowsOnceAndModelLimitsPerModel() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    func meter(_ id: String, used: UInt64, observed: Int64?) -> UiMeter {
+        UiMeter(id: id, label: id, source: "provider", unit: "requests", used: used, limit: 100,
+                windowStartMs: nil, resetsAtMs: nil, observedMs: observed)
+    }
+    func route(_ model: String, _ meters: [UiMeter]) -> UiPlanRoute {
+        UiPlanRoute(planId: "plan", preferenceKey: ":plan:plan", account: "OpenAI", title: "OpenAI API key",
+                    modelId: model, endpoints: [], spec: "openai:\(model)", enabled: true, ready: true, oauth: false,
+                    allowance: "", complimentaryPool: nil, meters: meters)
+    }
+    store.routeCatalog = [
+        UiModelRoutes(modelId: "a", routes: [route("a", [meter("plan:primary", used: 10, observed: 1), meter("requests", used: 99, observed: 1)])],
+                      preferredSpec: nil, pickable: true),
+        UiModelRoutes(modelId: "b", routes: [route("b", [meter("plan:primary", used: 30, observed: 2), meter("requests", used: 5, observed: 3)])],
+                      preferredSpec: nil, pickable: true),
+    ]
+    let meters = store.meters(forPlan: "plan")
+    #expect(meters.map(\.id) == ["a/requests", "b/requests", "plan:primary"])
+    #expect(meters.map(\.used) == [99, 5, 30])
+    #expect(meters[0].label == "a · requests")
+}

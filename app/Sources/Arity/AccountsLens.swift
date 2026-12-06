@@ -104,12 +104,19 @@ extension AppStore {
         }
     }
 
-    /// A plan's usage windows across every model it serves, newest report per window.
+    /// A plan's usage windows across every model it serves. Plan windows and daily pools are
+    /// shared, so each shows once with its newest report; other limits are per model and say so.
     func meters(forPlan planId: String) -> [UiMeter] {
         var latest: [String: UiMeter] = [:]
-        for meter in routeCatalog.lazy.flatMap(\.routes).filter({ $0.planId == planId }).flatMap(\.meters) {
-            if let seen = latest[meter.id], (seen.observedMs ?? 0) >= (meter.observedMs ?? 0) { continue }
-            latest[meter.id] = meter
+        for route in routeCatalog.lazy.flatMap(\.routes) where route.planId == planId {
+            for var meter in route.meters {
+                if !meter.id.hasPrefix("plan:") && !meter.id.hasPrefix("daily:") {
+                    meter.id = "\(route.modelId)/\(meter.id)"
+                    meter.label = "\(route.modelId) · \(meter.label)"
+                }
+                if let seen = latest[meter.id], (seen.observedMs ?? 0) >= (meter.observedMs ?? 0) { continue }
+                latest[meter.id] = meter
+            }
         }
         return latest.values.sorted { $0.id < $1.id }
     }
