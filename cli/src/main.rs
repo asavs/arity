@@ -11,14 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use arity_core::catalog::{self, Catalog};
+use arity_core::catalog::{self, Catalog, UiModelRoutes, UiPlanRoute};
 use arity_core::codec::ModelClient;
 use arity_core::ffi::UiModelOption;
 use arity_core::runner::{self, DEFAULT_SYSTEM_PROMPT};
 use arity_core::secrets;
 use arity_core::store::{LeaseRow, Store};
 use arity_core::types::{
-    DeliveryMode, Entry, EntryKind, ProviderConfig, ThreadRow, ThreadStatus, WireCodec, now_ms,
+    AllowanceSetting, DeliveryMode, Entry, EntryKind, ProviderConfig, ThreadRow, ThreadStatus,
+    WireCodec, now_ms,
 };
 use arity_core::workspace;
 use serde_json::{Value, json};
@@ -45,6 +46,9 @@ Commands:
   provider set <name> <url> --wire chat_completions|responses [--needs-key] [--key-name <k>] [--session-header <h>] [--models <m1,m2>] [--json]
   limits [<provider>] [--json]
   routes [<model>] [--json]
+  routes order <model> <route>... [--req-id <id>]
+  routes enable|disable <model> <route> [--req-id <id>]
+  routes allowance <provider> <scope> <value> [--req-id <id>]
   key set <name> [<key>]
   key rm <name>
   login
@@ -1484,7 +1488,105 @@ fn route_models(data_dir: &Path, providers: &[ProviderConfig]) -> Vec<UiModelOpt
     catalog::configured_models(data_dir, providers, &probes)
 }
 
+/// A route named by its preference key, one of its specs, or the provider of one of its wires.
+fn find_route<'a>(entry: &'a UiModelRoutes, name: &str) -> Result<&'a UiPlanRoute> {
+    if let Some(route) = entry
+        .routes
+        .iter()
+        .find(|r| r.preference_key == name || r.endpoints.iter().any(|e| e.spec == name))
+    {
+        return Ok(route);
+    }
+    let matches: Vec<&UiPlanRoute> =
+        entry.routes.iter().filter(|r| r.endpoints.iter().any(|e| e.provider == name)).collect();
+    match matches[..] {
+        [route] => Ok(route),
+        [] => bail!("no route '{name}' for model '{}'", entry.model_id),
+        _ => bail!(
+            "'{name}' matches several routes for '{}'; name one by spec: {}",
+            entry.model_id,
+            matches.iter().map(|r| r.spec.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
 fn cmd_routes(data_dir: &Path, args: &[String]) -> Result<()> {
+    let Some((sub @ ("order" | "enable" | "disable" | "allowance"), rest)) =
+        args.split_first().map(|(s, r)| (s.as_str(), r))
+    else {
+        return cmd_routes_show(data_dir, args);
+    };
+    let mut req_id: Option<String> = None;
+    let mut names: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--req-id" => req_id = Some(take_flag_value(rest, &mut i, "--req-id")?),
+            other if other.starts_with('-') => bail!("unknown flag '{other}' for routes {sub}"),
+            other => names.push(other),
+        }
+        i += 1;
+    }
+    let req_id = req_id.unwrap_or_else(random_req_id);
+    let mut store = Store::open(data_dir)?;
+    let providers = store.list_providers()?;
+
+    if sub == "allowance" {
+        let [provider, scope, value] = names[..] else {
+            bail!("usage: arity routes allowance <provider> <scope> <value>");
+        };
+        let config = providers
+            .iter()
+            .find(|p| p.name == provider)
+            .ok_or_else(|| anyhow!("provider '{provider}' not found"))?;
+        let setting = AllowanceSetting {
+            account: catalog::Plan::of(config).id,
+            scope: scope.to_string(),
+            value: value.to_string(),
+        };
+        store.set_allowance(setting, &req_id)?;
+        println!("allowance {scope}={value} saved for {provider}");
+        return Ok(());
+    }
+
+    let Some((model, routes)) = names.split_first() else {
+        bail!("usage: arity routes {sub} <model> <route>...");
+    };
+    ensure!(
+        sub == "order" && !routes.is_empty() || routes.len() == 1,
+        "usage: arity routes {}",
+        if sub == "order" { "order <model> <route>..." } else { "enable|disable <model> <route>" }
+    );
+    let models = route_models(data_dir, &providers);
+    let entry = Catalog {
+        providers: &providers,
+        models: &models,
+        preferences: &store.list_route_preferences()?,
+        allowances: &[],
+        usage: &[],
+        limits: &[],
+        now_ms: 0,
+    }
+    .model(model);
+    let keys: Vec<String> = routes
+        .iter()
+        .map(|name| find_route(&entry, name).map(|r| r.preference_key.clone()))
+        .collect::<Result<_>>()?;
+    let (order, toggled) = if sub == "order" {
+        (keys, None)
+    } else {
+        let route = find_route(&entry, routes[0])?;
+        let flip = route.enabled != (sub == "enable");
+        (Vec::new(), flip.then(|| route.preference_key.clone()))
+    };
+    if sub == "order" || toggled.is_some() {
+        catalog::save_route_order(&mut store, &models, model, &order, toggled.as_deref(), None, &req_id)?;
+    }
+    drop(store);
+    cmd_routes_show(data_dir, &[entry.model_id])
+}
+
+fn cmd_routes_show(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut model: Option<&str> = None;
     let mut as_json = false;
     for arg in args {
