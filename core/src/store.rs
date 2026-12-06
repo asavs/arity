@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, Transact
 use serde_json::{Value, json};
 
 use crate::types::{
-    DeliveryMode, DeliveryRow, DeliveryState, Entry, EntryKind, InterruptReason, ProviderConfig,
-    RateLimitRecord, StoreError, ThreadRow, ThreadStatus, TokenUsage, ToolCallItem,
+    AllowanceSetting, DailyModelUsage, DeliveryMode, DeliveryRow, DeliveryState, Entry, EntryKind, InterruptReason, ProviderConfig,
+    RateLimitRecord, RoutePreference, StoreError, ThreadRow, ThreadStatus, TokenUsage, ToolCallItem,
     ToolReceiptStatus, WireCodec, now_ms,
 };
 
@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE INDEX IF NOT EXISTS idx_entries_thread_id ON entries(thread_id, id);
 CREATE INDEX IF NOT EXISTS idx_entries_parent_id ON entries(parent_id);
 
+CREATE INDEX IF NOT EXISTS idx_picker_entries ON entries(kind, id)
+    WHERE kind IN ('routes.ordered', 'allowance.configured');
+CREATE INDEX IF NOT EXISTS idx_daily_usage ON entries(created_ms) WHERE kind = 'model.completed';
+
 CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY,
     epoch INTEGER NOT NULL DEFAULT 0,
@@ -106,6 +110,17 @@ CREATE TABLE IF NOT EXISTS providers (
     key_name TEXT NOT NULL,
     session_header TEXT,
     models TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS route_preferences (
+    model_id TEXT NOT NULL, provider TEXT NOT NULL, rank INTEGER NOT NULL, enabled INTEGER NOT NULL,
+    PRIMARY KEY (model_id, provider)
+);
+
+CREATE TABLE IF NOT EXISTS route_rate_limits (
+    model_id TEXT NOT NULL, provider TEXT NOT NULL, limit_name TEXT NOT NULL,
+    limit_val INTEGER NOT NULL, remaining INTEGER NOT NULL, reset_secs INTEGER, observed_ms INTEGER NOT NULL,
+    PRIMARY KEY (model_id, provider, limit_name)
 );
 
 CREATE TABLE IF NOT EXISTS rate_limits (
@@ -227,6 +242,16 @@ impl Store {
                 upsert_provider_tx(&tx, &p)?;
             }
         }
+        // Import preferences from builds that stored them before introducing route events.
+        let legacy = tx.query_row("SELECT EXISTS(SELECT 1 FROM route_preferences)
+            AND NOT EXISTS(SELECT 1 FROM entries WHERE kind = 'routes.ordered')", [], |r| r.get::<_, bool>(0))?;
+        if legacy {
+            let routes = read_route_preferences(&tx)?;
+            for group in routes.chunk_by(|a, b| a.model_id == b.model_id) {
+                insert_and_apply(&tx, "", None, 0, EntryKind::RoutesOrdered, None, "migration", None,
+                    json!({"model": group[0].model_id, "routes": group}))?;
+            }
+        }
         tx.commit()?;
 
         Ok(Self { data_dir: data_dir.to_path_buf(), conn })
@@ -238,6 +263,7 @@ impl Store {
 
     pub fn rebuild_projections(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM route_preferences", [])?;
         tx.execute("DELETE FROM deliveries", [])?;
         tx.execute("DELETE FROM threads", [])?;
         let sql = format!("SELECT {ENTRY_COLS} FROM entries ORDER BY id ASC");
@@ -307,15 +333,76 @@ impl Store {
     }
 
     pub fn upsert_provider(&mut self, p: &ProviderConfig) -> Result<(), StoreError> {
+        // Route preference keys start with a colon and share a column with provider names.
+        if p.name.starts_with(':') {
+            return Err(StoreError::ProtocolViolation(format!("provider name '{}' must not start with ':'", p.name)));
+        }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upsert_provider_tx(&tx, p)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn record_rate_limits(&mut self, limits: &[RateLimitRecord]) -> Result<(), StoreError> {
+    pub fn list_route_preferences(&self) -> Result<Vec<RoutePreference>, StoreError> {
+        read_route_preferences(&self.conn)
+    }
+
+    pub fn set_route_preferences(&mut self, model: &str, routes: &[RoutePreference], request_id: &str) -> Result<(), StoreError> {
+        self.append_picker_intent(EntryKind::RoutesOrdered, json!({"model": model, "routes": routes}), request_id)
+    }
+
+    pub fn set_allowance(&mut self, setting: AllowanceSetting, request_id: &str) -> Result<(), StoreError> {
+        self.append_picker_intent(EntryKind::AllowanceConfigured, json!(setting), request_id)
+    }
+
+    fn append_picker_intent(&mut self, kind: EntryKind, body: Value, request_id: &str) -> Result<(), StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if get_entry_by_request_id(&tx, request_id)?.is_none() {
+            insert_and_apply(&tx, "", None, 0, kind, Some(request_id), "client", None, body)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_allowances(&self) -> Result<Vec<AllowanceSetting>, StoreError> {
+        collect_rows(&self.conn, "SELECT json_extract(body,'$.account'), json_extract(body,'$.scope'),
+            json_extract(body,'$.value') FROM entries WHERE kind = 'allowance.configured' AND id IN (
+                SELECT MAX(id) FROM entries WHERE kind = 'allowance.configured'
+                GROUP BY json_extract(body,'$.account'), json_extract(body,'$.scope'))", [], |r| {
+            Ok(AllowanceSetting { account: r.get(0)?, scope: r.get(1)?, value: r.get(2)? })
+        })
+    }
+
+    pub fn daily_model_usage(&self) -> Result<Vec<DailyModelUsage>, StoreError> {
+        self.daily_model_usage_at(now_ms())
+    }
+
+    /// Tokens per `provider:model` spec over the UTC day containing `now_ms`.
+    pub fn daily_model_usage_at(&self, now_ms: i64) -> Result<Vec<DailyModelUsage>, StoreError> {
+        let midnight = now_ms.div_euclid(86_400_000) * 86_400_000;
+        collect_rows(&self.conn, "SELECT json_extract(body,'$.model'), SUM(json_extract(body,'$.usage.total'))
+            FROM entries WHERE kind = 'model.completed' AND created_ms >= ?1 AND created_ms < ?2
+            AND json_extract(body,'$.usage.total') IS NOT NULL GROUP BY json_extract(body,'$.model')",
+            params![midnight, midnight + 86_400_000], |r| Ok(DailyModelUsage { spec: r.get(0)?, tokens: r.get::<_, i64>(1)? as u64 }))
+    }
+
+    pub fn list_route_limits(&self) -> Result<Vec<(String, RateLimitRecord)>, StoreError> {
+        let sql = format!("SELECT {RATE_LIMIT_COLS}, model_id FROM route_rate_limits ORDER BY model_id, provider, limit_name");
+        collect_rows(&self.conn, &sql, [], |r| Ok((r.get(6)?, row_to_rate_limit(r)?)))
+    }
+
+    pub fn record_rate_limits(&mut self, model: &str, limits: &[RateLimitRecord]) -> Result<(), StoreError> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for r in limits {
+            tx.execute(
+                "INSERT INTO route_rate_limits (model_id, provider, limit_name, limit_val, remaining, reset_secs, observed_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(model_id, provider, limit_name) DO UPDATE SET
+                     limit_val = excluded.limit_val, remaining = excluded.remaining,
+                     reset_secs = excluded.reset_secs, observed_ms = excluded.observed_ms
+                 WHERE excluded.observed_ms >= route_rate_limits.observed_ms",
+                params![model, r.provider, r.limit_name, r.limit_val as i64, r.remaining as i64, r.reset_secs.map(|s| s as i64), r.observed_ms],
+            )?;
             tx.execute(
                 "INSERT INTO rate_limits (provider, limit_name, limit_val, remaining, reset_secs, observed_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -887,8 +974,25 @@ impl Store {
 // Projection engine (single source of truth for live writes AND replay)
 // -----------------------------------------------------------------------------
 
+fn read_route_preferences(conn: &Connection) -> Result<Vec<RoutePreference>, StoreError> {
+        collect_rows(conn,
+            "SELECT model_id, provider, enabled FROM route_preferences ORDER BY model_id, rank", [],
+            |row| Ok(RoutePreference { model_id: row.get(0)?, provider: row.get(1)?, enabled: row.get(2)? }),
+        )
+}
+
 fn apply_entry_to_projections(tx: &Transaction<'_>, entry: &Entry) -> Result<(), StoreError> {
     match entry.kind {
+        EntryKind::RoutesOrdered => {
+            let model = entry.body["model"].as_str().ok_or_else(|| StoreError::ProtocolViolation("Missing model".into()))?;
+            let routes: Vec<RoutePreference> = serde_json::from_value(entry.body["routes"].clone()).map_err(anyhow::Error::from)?;
+            tx.execute("DELETE FROM route_preferences WHERE model_id = ?1", [model])?;
+            for (rank, route) in routes.iter().enumerate() {
+                tx.execute("INSERT INTO route_preferences (model_id, provider, rank, enabled) VALUES (?1, ?2, ?3, ?4)",
+                    params![model, route.provider, rank as i64, route.enabled])?;
+            }
+        }
+        EntryKind::AllowanceConfigured => {} // Read directly from the event log.
         EntryKind::ThreadCreated | EntryKind::ThreadForked => {
             let model = json_opt_str(&entry.body, "model").unwrap_or_default();
             let base_tree_sha = json_opt_str(&entry.body, "base_tree_sha");
@@ -1347,7 +1451,7 @@ mod tests {
         assert_eq!(codex.wire, WireCodec::Responses);
 
         store
-            .record_rate_limits(&[RateLimitRecord {
+            .record_rate_limits("test-model", &[RateLimitRecord {
                 provider: "openai".into(),
                 limit_name: "requests".into(),
                 limit_val: 500,
@@ -1359,7 +1463,33 @@ mod tests {
         let limits = store.list_rate_limits(Some("openai")).unwrap();
         assert_eq!(limits.len(), 1);
         assert_eq!(limits[0].remaining, 420);
+        assert_eq!(store.list_route_limits().unwrap(), [("test-model".into(), limits[0].clone())]);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn route_order_and_opt_out_survive_reopen_and_failed_replacement() {
+        let (dir, mut store) = temp_store();
+        let mut colon = store.get_provider("openai").unwrap().unwrap();
+        colon.name = ":plan:x".into();
+        assert!(store.upsert_provider(&colon).is_err());
+        let route = |model: &str, provider: &str, enabled| RoutePreference {
+            model_id: model.into(), provider: provider.into(), enabled,
+        };
+        let a = route("a", "first", true);
+        let b = route("a", "second", false);
+        let c = route("b", "second", true);
+        store.set_route_preferences("a", &[a.clone(), b.clone()], "prefs-a").unwrap();
+        store.set_route_preferences("b", std::slice::from_ref(&c), "prefs-b").unwrap();
+        assert!(store.set_route_preferences("a", &[a.clone(), a.clone()], "prefs-bad").is_err());
+        drop(store);
+        let mut store = Store::open(&dir).unwrap();
+        store.set_route_preferences("a", &[], "prefs-a").unwrap();
+        let before = store.list_route_preferences().unwrap();
+        store.rebuild_projections().unwrap();
+        assert_eq!(store.list_route_preferences().unwrap(), before);
+        assert_eq!(store.list_route_preferences().unwrap(), [a, b, c]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

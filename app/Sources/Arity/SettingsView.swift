@@ -22,6 +22,8 @@ struct SettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
+                ModelRoutesSection()
+
                 Section {
                     ForEach(store.providers, id: \.name) { provider in
                         ProviderRow(provider: provider)
@@ -83,9 +85,10 @@ struct SettingsView: View {
                     }
                 }
 
-                if !store.rateLimits.isEmpty {
+                let providerLimits = store.rateLimits.filter { $0.modelId == nil && !$0.limitName.hasPrefix("plan:") }
+                if !providerLimits.isEmpty {
                     Section("Rate Limits") {
-                        ForEach(store.rateLimits, id: \.self) { limit in
+                        ForEach(providerLimits, id: \.self) { limit in
                             HStack {
                                 Text("\(limit.provider) · \(limit.limitName)")
                                     .font(.callout)
@@ -94,7 +97,7 @@ struct SettingsView: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 if let reset = limit.resetSecs {
-                                    Text("resets in \(reset)s")
+                                    Text("reset \(Date(timeIntervalSince1970: Double(limit.observedMs) / 1000 + Double(reset)).formatted(date: .abbreviated, time: .shortened))")
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                 }
