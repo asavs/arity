@@ -699,6 +699,31 @@ impl ArityClient {
         Ok(Store::open(&self.data_dir)?.set_route_preferences(&model, &routes, &request_id)?)
     }
 
+    /// Puts `order` (preference keys) first, flips `toggled`, and moves `preferred_wire` (a spec)
+    /// first within its route, then appends the `routes.ordered` entry. `arity routes` writes
+    /// through the same `catalog::save_route_order`.
+    pub fn save_route_order(
+        &self,
+        model: String,
+        order: Vec<String>,
+        toggled: Option<String>,
+        preferred_wire: Option<String>,
+        request_id: String,
+    ) -> Result<(), FfiError> {
+        let models = self.available_models()?;
+        let mut store = Store::open(&self.data_dir)?;
+        catalog::save_route_order(
+            &mut store,
+            &models,
+            &model,
+            &order,
+            toggled.as_deref(),
+            preferred_wire.as_deref(),
+            &request_id,
+        )?;
+        Ok(())
+    }
+
     pub fn allowance_settings(&self) -> Result<Vec<AllowanceSetting>, FfiError> {
         Ok(Store::open(&self.data_dir)?.list_allowances()?)
     }

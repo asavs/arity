@@ -2,7 +2,7 @@ import ArityCore
 import SwiftUI
 
 extension UiPlanRoute: Identifiable {
-    public var id: String { planId }
+    public var id: String { preferenceKey }
     var selected: UiModelOption { endpoints.first { $0.spec == spec } ?? endpoints[0] }
     var openAIKey: Bool { account == "OpenAI" && !oauth }
 }
@@ -36,9 +36,7 @@ struct ModelRoutePicker: View {
         .accessibilityValue(label)
     }
 
-    private var selectedModel: String {
-        selection.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
-    }
+    private var selectedModel: String { store.catalogModel(for: selection) }
 
     private var label: String {
         if selection.isEmpty { return "Choose model" }
@@ -56,8 +54,7 @@ struct ModelRoutesSection: View {
 
     private var model: String {
         if store.modelIDs.contains(selection) { return selection }
-        if let active = store.selectedSummary?.model,
-           let option = store.models.first(where: { $0.spec == active }) { return option.modelId }
+        if let active = store.selectedSummary?.model, !active.isEmpty { return store.catalogModel(for: active) }
         return store.modelIDs.first ?? ""
     }
 

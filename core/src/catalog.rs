@@ -1,7 +1,8 @@
 //! Plan catalog: groups wire endpoints into plans, orders a model's routes, and builds usage meters.
 //!
 //! Pure over its inputs (including the clock) so frontends render what it returns and decide nothing.
-//! The exception is `probe_local_models`, which asks local endpoints what they serve.
+//! The exceptions are `probe_local_models`, which asks local endpoints what they serve, and
+//! `save_route_order`, which appends the `routes.ordered` entry for a reorder or toggle.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -11,6 +12,7 @@ use serde::Serialize;
 
 use crate::ffi::UiModelOption;
 use crate::secrets;
+use crate::store::Store;
 use crate::types::{
     AllowanceSetting, DailyModelUsage, ProviderConfig, RateLimitRecord, RoutePreference,
 };
@@ -116,6 +118,75 @@ pub fn configured_models(
     out
 }
 
+/// Well-known models from strongest to weakest on public coding benchmarks, each with wire
+/// aliases that are the same weights. Models not listed sort after these, by id.
+const BENCHMARK_ORDER: &[(&str, &[&str])] = &[
+    ("gpt-6.2-sol", &["gpt-6.2-sol-codex"]),
+    ("claude-opus-4-5", &["claude-opus-4.5"]),
+    ("gpt-6.1-terra", &["gpt-6.1-terra-codex"]),
+    ("claude-sonnet-4-5", &["claude-sonnet-4.5"]),
+    ("gemini-2.5-pro", &["gemini-2.5-pro-preview"]),
+    ("o4-mini", &[]),
+    ("gpt-4.1", &[]),
+    ("gpt-4.1-mini", &[]),
+    ("hermes-4-405b", &[]),
+    ("hermes-4-70b", &[]),
+    ("claude-haiku-4-5", &["claude-haiku-4.5"]),
+    ("gemini-2.5-flash", &[]),
+    ("hermes-4.3-36b", &[]),
+    ("kimi-k3", &["kimi-k3-instruct"]),
+    ("deepseek-r1", &[]),
+    ("deepseek-v3", &[]),
+    ("qwen3.5-4b", &["qwen3.5-4b-instruct"]),
+    ("gemma-4-e4b-it", &["gemma-4-e4b"]),
+];
+
+/// Router tiers that serve the same weights under another price or latency.
+const TIER_SUFFIXES: &[&str] = &[":free", ":beta", ":exacto", ":extended", ":nitro", ":floor", ":online"];
+
+/// Packaging that leaves the model itself unchanged, longest first.
+const PACKAGING_SUFFIXES: &[&str] =
+    &["-mlx-4bit", "-mlx-6bit", "-mlx-8bit", "-mlx-fp16", "-mlx", "-4bit", "-6bit", "-8bit", "-fp8", "-bf16", "-gguf"];
+
+/// The model a wire id names, so one model offered by several providers is listed once.
+/// Drops the vendor prefix (`moonshotai/`), router tiers (`:free`), quantization and
+/// packaging, and dated snapshots, then maps known aliases. Wire ids stay on the endpoints
+/// for sending, so this changes only how routes are grouped.
+pub fn canonical_model(wire: &str) -> String {
+    let leaf = wire.trim().rsplit('/').next().unwrap_or("").trim();
+    let mut id = leaf.to_ascii_lowercase().replace(['_', ' '], "-");
+    if let Some(tier) = TIER_SUFFIXES.iter().find(|t| id.ends_with(*t)) {
+        id.truncate(id.len() - tier.len());
+    }
+    if let Some(stripped) = PACKAGING_SUFFIXES.iter().find_map(|s| id.strip_suffix(s)).filter(|s| !s.is_empty()) {
+        id = stripped.to_string();
+    }
+    id = undated(&id).to_string();
+    match BENCHMARK_ORDER.iter().find(|(c, aliases)| *c == id || aliases.contains(&id.as_str())) {
+        Some((canonical, _)) => canonical.to_string(),
+        None if id.is_empty() => wire.trim().to_string(),
+        None => id,
+    }
+}
+
+fn benchmark_rank(canonical: &str) -> usize {
+    BENCHMARK_ORDER.iter().position(|(c, _)| *c == canonical).unwrap_or(usize::MAX)
+}
+
+/// `gpt-4.1-2025-04-14` and `claude-sonnet-4-5-20250929` without their snapshot date.
+fn undated(model: &str) -> &str {
+    let date = |tail: &[u8], dashes: &[usize]| {
+        tail.iter().enumerate().all(|(i, c)| if dashes.contains(&i) { *c == b'-' } else { c.is_ascii_digit() })
+    };
+    let b = model.as_bytes();
+    for (len, dashes) in [(11, &[0usize, 5, 8][..]), (9, &[0][..])] {
+        if b.len() > len && date(&b[b.len() - len..], dashes) {
+            return &model[..model.len() - len];
+        }
+    }
+    model
+}
+
 /// One credential at one endpoint. The wire codec is deliberately not part of the identity,
 /// so `openai` and `openai-chat` are the same plan while `opencode` and `opencode-go` are not.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -215,16 +286,7 @@ pub enum ComplimentaryPool {
 impl ComplimentaryPool {
     pub fn for_model(model: &str) -> Option<Self> {
         // Dated snapshots share a group with their undated alias.
-        let b = model.as_bytes();
-        let dated = b.len() > 11 && {
-            let tail = &b[b.len() - 11..];
-            tail.iter().enumerate().all(|(i, c)| match i {
-                0 | 5 | 8 => *c == b'-',
-                _ => c.is_ascii_digit(),
-            })
-        };
-        let alias = if dated { &model[..model.len() - 11] } else { model };
-        match alias {
+        match undated(model) {
             "gpt-5.6-sol" | "gpt-5.5" | "gpt-5.4" | "gpt-5.2" | "gpt-5.1" | "gpt-5.1-codex"
             | "gpt-5-codex" | "gpt-5" | "gpt-5-chat-latest" | "gpt-4.5-preview" | "gpt-4.1"
             | "gpt-4o" | "o3" | "o1-preview" | "o1" => Some(Self::Standard),
@@ -294,6 +356,7 @@ pub struct UiPlanRoute {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 pub struct UiModelRoutes {
+    /// Canonical model id (see `canonical_model`); each endpoint keeps its own wire id.
     pub model_id: String,
     /// Enabled routes in preference order, then disabled ones.
     pub routes: Vec<UiPlanRoute>,
@@ -314,20 +377,24 @@ pub struct Catalog<'a> {
 }
 
 impl Catalog<'_> {
+    /// Every model in benchmark order, then by id.
     pub fn all(&self) -> Vec<UiModelRoutes> {
-        let mut ids: Vec<&str> = self.models.iter().map(|m| m.model_id.as_str()).collect();
-        ids.sort_unstable();
+        let mut ids: Vec<String> = self.models.iter().map(|m| canonical_model(&m.model_id)).collect();
+        ids.sort_unstable_by(|a, b| benchmark_rank(a).cmp(&benchmark_rank(b)).then_with(|| a.cmp(b)));
         ids.dedup();
-        ids.into_iter().map(|id| self.model(id)).collect()
+        ids.iter().map(|id| self.model(id)).collect()
     }
 
+    /// `model` may be a canonical or a wire id.
     pub fn model(&self, model: &str) -> UiModelRoutes {
-        let routes = self.routes(model);
+        let model = canonical_model(model);
+        let routes = self.routes(&model);
         let preferred_spec = routes.iter().find(|r| r.enabled && r.ready).map(|r| r.spec.clone());
         let pickable = routes.iter().any(|r| r.ready || !r.oauth);
-        UiModelRoutes { model_id: model.to_string(), routes, preferred_spec, pickable }
+        UiModelRoutes { model_id: model, routes, preferred_spec, pickable }
     }
 
+    /// Routes for a canonical model id: one per plan and wire model id.
     pub fn routes(&self, model: &str) -> Vec<UiPlanRoute> {
         let configs: HashMap<&str, &ProviderConfig> =
             self.providers.iter().map(|p| (p.name.as_str(), p)).collect();
@@ -340,24 +407,40 @@ impl Catalog<'_> {
         let mut options: Vec<&UiModelOption> = self
             .models
             .iter()
-            .filter(|m| m.model_id == model && configs.contains_key(m.provider.as_str()))
+            .filter(|m| configs.contains_key(m.provider.as_str()) && canonical_model(&m.model_id) == model)
             .collect();
         options.sort_by(|a, b| {
-            rank_of(&a.provider).cmp(&rank_of(&b.provider)).then_with(|| a.provider.cmp(&b.provider))
+            rank_of(&a.provider)
+                .cmp(&rank_of(&b.provider))
+                .then_with(|| a.provider.cmp(&b.provider))
+                .then_with(|| (a.model_id != model).cmp(&(b.model_id != model)))
+                .then_with(|| a.model_id.cmp(&b.model_id))
         });
 
-        let mut groups: Vec<(Plan, Vec<&UiModelOption>)> = Vec::new();
+        // One plan can serve a model under several wire ids (`:free` and paid); each is a route.
+        let mut groups: Vec<(Plan, &str, Vec<&UiModelOption>)> = Vec::new();
         for option in options {
             let plan = Plan::of(configs[option.provider.as_str()]);
-            match groups.iter_mut().find(|(p, _)| *p == plan) {
-                Some((_, members)) => members.push(option),
-                None => groups.push((plan, vec![option])),
+            let wire = option.model_id.as_str();
+            match groups.iter_mut().find(|(p, w, _)| *p == plan && *w == wire) {
+                Some((_, _, members)) => members.push(option),
+                None => groups.push((plan, wire, vec![option])),
             }
         }
+        let shared: HashSet<&Plan> = groups
+            .iter()
+            .enumerate()
+            .filter(|(i, (plan, _, _))| groups.iter().skip(i + 1).any(|(p, _, _)| p == plan))
+            .map(|(_, (plan, _, _))| plan)
+            .collect();
 
         let mut ranked: Vec<(usize, UiPlanRoute)> = Vec::new();
-        for (plan, endpoints) in groups {
-            let key = plan.preference_key();
+        for (plan, wire, endpoints) in &groups {
+            let key = if *wire == model {
+                plan.preference_key()
+            } else {
+                format!("{}:{wire}", plan.preference_key())
+            };
             let flag = |o: &UiModelOption| prefs.get(o.provider.as_str()).map(|p| p.1);
             // Earlier builds ranked and disabled individual wire endpoints; honor those rows.
             let flags: Vec<bool> = endpoints.iter().filter_map(|o| flag(o)).collect();
@@ -384,7 +467,8 @@ impl Catalog<'_> {
                 .and_then(|name| configs.get(name).copied())
                 .unwrap_or(first);
             let selected = wires.iter().find(|o| o.ready).unwrap_or(&wires[0]);
-            let pool = plan.openai_key().then(|| ComplimentaryPool::for_model(model)).flatten();
+            let pool = plan.openai_key().then(|| ComplimentaryPool::for_model(wire)).flatten();
+            let title = plan.title(named);
 
             ranked.push((
                 rank,
@@ -392,15 +476,15 @@ impl Catalog<'_> {
                     plan_id: plan.id.clone(),
                     preference_key: key,
                     account: plan.account(named),
-                    title: plan.title(named),
+                    title: if shared.contains(plan) { format!("{title} · {wire}") } else { title },
                     model_id: model.to_string(),
                     spec: selected.spec.clone(),
                     enabled,
                     ready: wires.iter().any(|o| o.ready),
                     oauth: plan.oauth,
-                    allowance: self.allowance_label(&plan, first, model, pool),
+                    allowance: self.allowance_label(plan, first, model, wire, pool),
                     complimentary_pool: pool.map(|p| p.as_str().to_string()),
-                    meters: self.meters(&plan, model, pool, &wires),
+                    meters: self.meters(plan, wire, pool, &wires),
                     endpoints: wires,
                 },
             ));
@@ -422,13 +506,14 @@ impl Catalog<'_> {
         plan: &Plan,
         config: &ProviderConfig,
         model: &str,
+        wire: &str,
         pool: Option<ComplimentaryPool>,
     ) -> String {
         let custom = self.allowance(plan, &format!("model/{model}"));
         if !custom.is_empty() {
             return custom.to_string();
         }
-        let free = model.ends_with(":free") || model.ends_with("-free");
+        let free = wire.ends_with(":free") || wire.ends_with("-free");
         let local = is_local_url(&config.url);
         let label = if plan.oauth {
             "ChatGPT subscription allowance"
@@ -442,7 +527,7 @@ impl Catalog<'_> {
         } else if plan.this_mac(config) {
             "Local inference"
         } else if plan.base == NOUS_BASE {
-            if model.ends_with(":free") { "Free model allowance" } else { "API credits" }
+            if wire.ends_with(":free") { "Free model allowance" } else { "API credits" }
         } else if plan.base == OPENCODE_GO_BASE || plan.base == OPENCODE_ZEN_BASE {
             if free {
                 "Free model allowance"
@@ -546,6 +631,78 @@ impl Catalog<'_> {
     }
 }
 
+/// Preference rows for `model` once its routes take the order of `ordered`, with `toggled`
+/// (a preference key) flipped and `preferred_wire` (a spec) moved first within its route.
+/// Rows for routes not shown, such as an unconfigured provider, are kept after these.
+pub fn ordered_preferences(
+    model: &str,
+    ordered: &[UiPlanRoute],
+    toggled: Option<&str>,
+    preferred_wire: Option<&str>,
+    existing: &[RoutePreference],
+) -> Vec<RoutePreference> {
+    let mut saved: Vec<RoutePreference> = Vec::new();
+    let mut push = |provider: &str, enabled| {
+        if !saved.iter().any(|p| p.provider == provider) {
+            saved.push(RoutePreference { model_id: model.to_string(), provider: provider.to_string(), enabled });
+        }
+    };
+    for route in ordered {
+        let enabled = route.enabled != (toggled == Some(route.preference_key.as_str()));
+        push(&route.preference_key, enabled);
+        let mut wires: Vec<&UiModelOption> = route.endpoints.iter().collect();
+        if let Some(i) = wires.iter().position(|w| Some(w.spec.as_str()) == preferred_wire) {
+            let wire = wires.remove(i);
+            wires.insert(0, wire);
+        }
+        for wire in wires {
+            push(&wire.provider, enabled);
+        }
+    }
+    let hidden: Vec<RoutePreference> = existing
+        .iter()
+        .filter(|p| p.model_id == model && !saved.iter().any(|s| s.provider == p.provider))
+        .cloned()
+        .collect();
+    saved.extend(hidden);
+    saved
+}
+
+/// Reorders or toggles one model's routes and appends the `routes.ordered` entry for it.
+/// `order` lists preference keys to put first; routes it leaves out keep their relative order.
+/// The app and the CLI both write through here, so replay sees the same entries from either.
+pub fn save_route_order(
+    store: &mut Store,
+    models: &[UiModelOption],
+    model: &str,
+    order: &[String],
+    toggled: Option<&str>,
+    preferred_wire: Option<&str>,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    let model = canonical_model(model);
+    let existing = store.list_route_preferences()?;
+    let providers = store.list_providers()?;
+    let catalog = Catalog {
+        providers: &providers,
+        models,
+        preferences: &existing,
+        allowances: &[],
+        usage: &[],
+        limits: &[],
+        now_ms: 0,
+    };
+    let mut routes = catalog.routes(&model);
+    let known = |key: &str| routes.iter().any(|r| r.preference_key == key);
+    if let Some(key) = order.iter().map(String::as_str).chain(toggled).find(|k| !known(k)) {
+        anyhow::bail!("no route '{key}' for model '{model}'");
+    }
+    routes.sort_by_key(|r| order.iter().position(|k| *k == r.preference_key).unwrap_or(usize::MAX));
+    let prefs = ordered_preferences(&model, &routes, toggled, preferred_wire, &existing);
+    store.set_route_preferences(&model, &prefs, request_id)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,21 +772,6 @@ mod tests {
         assert!(catalog(&providers, &models, &[]).model("gpt-4.1").pickable);
         let signed_out = [option("codex", "gpt-6.2-sol", false)];
         assert!(!catalog(&providers, &signed_out, &[]).model("gpt-6.2-sol").pickable);
-    }
-
-    #[test]
-    fn local_endpoints_are_ready_only_after_answering_a_probe() {
-        let mut mlx = provider("mlx", "http://127.0.0.1:8080/v1", WireCodec::ChatCompletions, "mlx", None);
-        mlx.needs_key = false;
-        mlx.models = vec!["configured".into()];
-        let dir = std::env::temp_dir();
-        let ready = |probes: &LocalProbes| -> Vec<(String, bool)> {
-            configured_models(&dir, std::slice::from_ref(&mlx), probes).into_iter().map(|m| (m.spec, m.ready)).collect()
-        };
-        assert_eq!(ready(&LocalProbes::new()), [("mlx:configured".to_string(), false)]);
-        assert_eq!(ready(&LocalProbes::from([("mlx".into(), None)])), [("mlx:configured".to_string(), false)]);
-        let live = LocalProbes::from([("mlx".into(), Some(vec!["live".into(), "configured".into()]))]);
-        assert_eq!(ready(&live), [("mlx:live".to_string(), true), ("mlx:configured".to_string(), true)]);
     }
 
     #[test]
@@ -720,6 +862,105 @@ mod tests {
         let seen: Vec<(&str, u64, &str)> = meters.iter().map(|m| (m.id.as_str(), m.used, m.unit.as_str())).collect();
         assert_eq!(seen, [("plan:codex:primary", 90, "percent"), ("requests", 60, "requests")]);
         assert_eq!(meters[1].resets_at_ms, Some(62_000));
+    }
+
+    #[test]
+    fn wire_ids_fold_onto_one_canonical_model() {
+        for (wire, canonical) in [
+            ("moonshotai/kimi-k3", "kimi-k3"),
+            ("moonshotai/Kimi-K3-Instruct:free", "kimi-k3"),
+            ("mlx-community/Qwen3.5-4B-MLX-4bit", "qwen3.5-4b"),
+            ("mlx-community/gemma-4-e4b-it-4bit", "gemma-4-e4b-it"),
+            ("Hermes-4-70B", "hermes-4-70b"),
+            ("gpt-4.1-2025-04-14", "gpt-4.1"),
+            ("anthropic/claude-sonnet-4.5", "claude-sonnet-4-5"),
+            ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
+            ("gpt-6.2-sol-codex", "gpt-6.2-sol"),
+            ("some-lab/new-model:beta", "new-model"),
+            ("/", "/"),
+        ] {
+            assert_eq!(canonical_model(wire), canonical, "{wire}");
+        }
+    }
+
+    #[test]
+    fn overlapping_providers_list_one_model_in_benchmark_order() {
+        let mut providers = providers();
+        providers.push(provider("router", "https://openrouter.ai/api/v1", WireCodec::ChatCompletions, "router", None));
+        let models = [
+            option("router", "zeta/unranked", true),
+            option("router", "openai/gpt-4.1", true),
+            option("router", "openai/gpt-4.1:free", true),
+            option("openai", "gpt-4.1-2025-04-14", true),
+            option("openai", "gpt-4.1", true),
+            option("codex", "gpt-6.2-sol", false),
+            option("router", "alpha/unranked", true),
+        ];
+        let all = catalog(&providers, &models, &[]).all();
+        let ids: Vec<&str> = all.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(ids, ["gpt-6.2-sol", "gpt-4.1", "unranked"]);
+        assert!(!all[0].pickable, "only a signed-out ChatGPT route serves it");
+        assert!(all[1].pickable && all[2].pickable);
+
+        let gpt = &all[1];
+        let specs: Vec<&str> = gpt.routes.iter().map(|r| r.spec.as_str()).collect();
+        assert_eq!(
+            specs,
+            ["openai:gpt-4.1", "openai:gpt-4.1-2025-04-14", "router:openai/gpt-4.1", "router:openai/gpt-4.1:free"]
+        );
+        let keys: HashSet<&str> = gpt.routes.iter().map(|r| r.preference_key.as_str()).collect();
+        assert_eq!(keys.len(), 4);
+        assert_eq!(gpt.routes[0].preference_key, Plan::of(&providers[0]).preference_key());
+        assert_eq!(gpt.routes[0].title, "OpenAI API key · gpt-4.1");
+        assert!(gpt.routes.iter().all(|r| r.model_id == "gpt-4.1"));
+        assert_eq!(gpt.routes[1].complimentary_pool.as_deref(), Some("standard"));
+        assert_eq!(catalog(&providers, &models, &[]).model("openai/gpt-4.1:free"), *gpt);
+    }
+
+    #[test]
+    fn local_endpoints_are_ready_only_after_answering_a_probe() {
+        let mut mlx = provider("mlx", "http://127.0.0.1:8080/v1", WireCodec::ChatCompletions, "mlx", None);
+        mlx.needs_key = false;
+        mlx.models = vec!["configured".into()];
+        let dir = std::env::temp_dir();
+        let ready = |probes: &LocalProbes| -> Vec<(String, bool)> {
+            configured_models(&dir, std::slice::from_ref(&mlx), probes).into_iter().map(|m| (m.spec, m.ready)).collect()
+        };
+        assert_eq!(ready(&LocalProbes::new()), [("mlx:configured".to_string(), false)]);
+        assert_eq!(ready(&LocalProbes::from([("mlx".into(), None)])), [("mlx:configured".to_string(), false)]);
+        let live = LocalProbes::from([("mlx".into(), Some(vec!["live".into(), "configured".into()]))]);
+        assert_eq!(ready(&live), [("mlx:live".to_string(), true), ("mlx:configured".to_string(), true)]);
+    }
+
+    #[test]
+    fn saved_order_toggles_one_route_moves_the_wire_and_keeps_hidden_rows() {
+        let providers = providers();
+        let models = [
+            option("openai", "gpt-4.1", true),
+            option("openai-chat", "gpt-4.1", true),
+            option("opencode", "gpt-4.1", true),
+        ];
+        let routes = catalog(&providers, &models, &[]).routes("gpt-4.1");
+        let (api, zen) = (&routes[0], &routes[1]);
+        let existing = [pref("gpt-4.1", "gone", false), pref("other", "openai", true)];
+        let saved = ordered_preferences(
+            "gpt-4.1",
+            &[zen.clone(), api.clone()],
+            Some(&api.preference_key),
+            Some("openai-chat:gpt-4.1"),
+            &existing,
+        );
+        assert_eq!(
+            saved,
+            [
+                pref("gpt-4.1", &zen.preference_key, true),
+                pref("gpt-4.1", "opencode", true),
+                pref("gpt-4.1", &api.preference_key, false),
+                pref("gpt-4.1", "openai-chat", false),
+                pref("gpt-4.1", "openai", false),
+                pref("gpt-4.1", "gone", false),
+            ]
+        );
     }
 
     #[test]
