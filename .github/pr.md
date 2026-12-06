@@ -4,7 +4,6 @@ These rules apply whether a branch lands through a GitHub pull request or a loca
 
 - Do the work on a branch off `main`. Agents working in parallel use their own worktree.
 - Before landing, bring the branch up to date with `main` and run the verify commands in [`AGENTS.md`](../AGENTS.md) at its tip.
-- Merge or push only when the owner says so.
 
 ## Pick the merge strategy
 
