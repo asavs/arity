@@ -157,13 +157,20 @@ const PACKAGING_SUFFIXES: &[&str] =
 pub fn canonical_model(wire: &str) -> String {
     let leaf = wire.trim().rsplit('/').next().unwrap_or("").trim();
     let mut id = leaf.to_ascii_lowercase().replace(['_', ' '], "-");
-    if let Some(tier) = TIER_SUFFIXES.iter().find(|t| id.ends_with(*t)) {
-        id.truncate(id.len() - tier.len());
+    // Strip until nothing changes, so folding a folded id is a no-op (`foo-4bit-mlx:free`).
+    loop {
+        let before = id.len();
+        if let Some(tier) = TIER_SUFFIXES.iter().find(|t| id.ends_with(*t)) {
+            id.truncate(id.len() - tier.len());
+        }
+        if let Some(stripped) = PACKAGING_SUFFIXES.iter().find_map(|s| id.strip_suffix(s)).filter(|s| !s.is_empty()) {
+            id = stripped.to_string();
+        }
+        id = undated(&id).to_string();
+        if id.len() == before {
+            break;
+        }
     }
-    if let Some(stripped) = PACKAGING_SUFFIXES.iter().find_map(|s| id.strip_suffix(s)).filter(|s| !s.is_empty()) {
-        id = stripped.to_string();
-    }
-    id = undated(&id).to_string();
     match BENCHMARK_ORDER.iter().find(|(c, aliases)| *c == id || aliases.contains(&id.as_str())) {
         Some((canonical, _)) => canonical.to_string(),
         None if id.is_empty() => wire.trim().to_string(),
@@ -400,9 +407,22 @@ impl Catalog<'_> {
     pub fn routes(&self, model: &str) -> Vec<UiPlanRoute> {
         let configs: HashMap<&str, &ProviderConfig> =
             self.providers.iter().map(|p| (p.name.as_str(), p)).collect();
-        let mut prefs: HashMap<&str, (usize, bool)> = HashMap::new();
-        for (rank, pref) in self.preferences.iter().filter(|p| p.model_id == model).enumerate() {
-            prefs.entry(pref.provider.as_str()).or_insert((rank, pref.enabled));
+        let mut prefs: HashMap<String, (usize, bool)> = HashMap::new();
+        let saved: Vec<(String, bool)> = if self.preferences.iter().any(|p| p.model_id == model) {
+            self.preferences.iter().filter(|p| p.model_id == model).map(|p| (p.provider.clone(), p.enabled)).collect()
+        } else {
+            // Rows saved before folding sit under a wire id; a plan key there names that wire's route.
+            self.preferences
+                .iter()
+                .filter(|p| canonical_model(&p.model_id) == model)
+                .map(|p| match p.provider.starts_with(":plan:") {
+                    true => (format!("{}:{}", p.provider, p.model_id), p.enabled),
+                    false => (p.provider.clone(), p.enabled),
+                })
+                .collect()
+        };
+        for (rank, (provider, enabled)) in saved.into_iter().enumerate() {
+            prefs.entry(provider).or_insert((rank, enabled));
         }
         let rank_of = |key: &str| prefs.get(key).map_or(usize::MAX, |p| p.0);
 
@@ -649,16 +669,26 @@ pub fn ordered_preferences(
             saved.push(RoutePreference { model_id: model.to_string(), provider: provider.to_string(), enabled });
         }
     };
-    for route in ordered {
-        let enabled = route.enabled != (toggled == Some(route.preference_key.as_str()));
-        push(&route.preference_key, enabled);
+    let enabled = |route: &UiPlanRoute| route.enabled != (toggled == Some(route.preference_key.as_str()));
+    let wires = |route: &UiPlanRoute| -> Vec<String> {
         let mut wires: Vec<&UiModelOption> = route.endpoints.iter().collect();
         if let Some(i) = wires.iter().position(|w| Some(w.spec.as_str()) == preferred_wire) {
             let wire = wires.remove(i);
             wires.insert(0, wire);
         }
-        for wire in wires {
-            push(&wire.provider, enabled);
+        wires.into_iter().map(|w| w.provider.clone()).collect()
+    };
+    // Routes for one model's aliases share wire rows, so the picked wire's route writes them first.
+    let picked = ordered.iter().find(|r| r.endpoints.iter().any(|w| Some(w.spec.as_str()) == preferred_wire));
+    if let Some(route) = picked {
+        for provider in wires(route) {
+            push(&provider, enabled(route));
+        }
+    }
+    for route in ordered {
+        push(&route.preference_key, enabled(route));
+        for provider in wires(route) {
+            push(&provider, enabled(route));
         }
     }
     let hidden: Vec<RoutePreference> = existing
@@ -879,10 +909,46 @@ mod tests {
             ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
             ("gpt-6.2-sol-codex", "gpt-6.2-sol"),
             ("some-lab/new-model:beta", "new-model"),
+            ("lab/foo-4bit-MLX", "foo"),
+            ("lab/foo-MLX-4bit-2025-01-02:free", "foo"),
             ("/", "/"),
         ] {
             assert_eq!(canonical_model(wire), canonical, "{wire}");
+            assert_eq!(canonical_model(canonical), canonical, "folding {canonical} again");
         }
+    }
+
+    #[test]
+    fn rows_saved_under_a_wire_id_still_apply_after_folding() {
+        let providers = providers();
+        let models = [option("opencode", "moonshotai/Kimi-K3", true), option("openai", "kimi-k3", true)];
+        let zen = Plan::of(&providers[3]).preference_key();
+        let api = Plan::of(&providers[0]).preference_key();
+        let legacy = [pref("moonshotai/Kimi-K3", &zen, false), pref("kimi-k3", &api, true)];
+        let entry = catalog(&providers, &models, &legacy[..1]).model("kimi-k3");
+        let zen_route = entry.routes.iter().find(|r| r.title == "OpenCode Zen").unwrap();
+        assert!(!zen_route.enabled);
+        assert_eq!(zen_route.preference_key, format!("{zen}:moonshotai/Kimi-K3"));
+        // Once rows exist under the canonical id, only those apply.
+        let entry = catalog(&providers, &models, &legacy).model("kimi-k3");
+        assert!(entry.routes.iter().all(|r| r.enabled));
+    }
+
+    #[test]
+    fn a_wire_picked_on_an_alias_route_survives_shared_rows() {
+        let providers = providers();
+        let models = [
+            option("openai", "gpt-4.1", true),
+            option("openai-chat", "gpt-4.1", true),
+            option("openai", "gpt-4.1-2025-04-14", true),
+            option("openai-chat", "gpt-4.1-2025-04-14", true),
+        ];
+        let routes = catalog(&providers, &models, &[]).routes("gpt-4.1");
+        assert_eq!(routes[1].spec, "openai:gpt-4.1-2025-04-14");
+        let saved = ordered_preferences("gpt-4.1", &routes, None, Some("openai-chat:gpt-4.1-2025-04-14"), &[]);
+        let after = catalog(&providers, &models, &saved).routes("gpt-4.1");
+        assert_eq!(after[1].spec, "openai-chat:gpt-4.1-2025-04-14");
+        assert_eq!(after[0].preference_key, routes[0].preference_key);
     }
 
     #[test]
@@ -955,11 +1021,11 @@ mod tests {
         assert_eq!(
             saved,
             [
+                pref("gpt-4.1", "openai-chat", false),
+                pref("gpt-4.1", "openai", false),
                 pref("gpt-4.1", &zen.preference_key, true),
                 pref("gpt-4.1", "opencode", true),
                 pref("gpt-4.1", &api.preference_key, false),
-                pref("gpt-4.1", "openai-chat", false),
-                pref("gpt-4.1", "openai", false),
                 pref("gpt-4.1", "gone", false),
             ]
         );
