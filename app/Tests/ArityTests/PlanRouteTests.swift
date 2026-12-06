@@ -38,3 +38,26 @@ import Testing
     #expect(reopened.routes(for: model).last?.enabled == false)
     #expect(reopened.allowanceValue(personal, scope: "daily-tier") == "lower")
 }
+
+@MainActor
+@Test func providersNamingOneModelDifferentlyShareItsRoutes() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    try client.setKey(keyName: "router", key: "fixture")
+    try client.upsertProvider(name: "router", url: "https://openrouter.ai/api/v1", wire: "chat_completions",
+                              needsKey: true, keyName: "router", sessionHeader: nil,
+                              models: ["openai/gpt-4.1", "openai/gpt-4.1:free"])
+    store.models = try client.availableModels()
+    store.reloadRoutes()
+    #expect(store.modelIDs.contains("gpt-6.2-sol"))
+    #expect(!store.pickerModelIDs.contains("gpt-6.2-sol"))
+    #expect(store.catalogModel(for: "router:openai/gpt-4.1:free") == "gpt-4.1")
+    let routes = store.routes(for: "gpt-4.1")
+    let free = try #require(routes.first { $0.spec == "router:openai/gpt-4.1:free" })
+    #expect(routes.count == 3 && Set(routes.map(\.id)).count == 3)
+    store.saveRoutes([free] + routes.filter { $0.id != free.id })
+    #expect(store.preferredRoute(for: "gpt-4.1")?.spec == free.spec)
+    #expect(store.resolvedSpec("openai:gpt-4.1") == free.spec)
+}

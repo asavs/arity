@@ -80,6 +80,9 @@ Restart if prompted, open Ubuntu, and complete the first-run user setup. If Ubun
 arity key set openai sk-...
 arity login                          # or sign in with ChatGPT (Plus/Pro OAuth)
 arity providers                      # inspect configured providers & readiness
+arity routes gpt-4.1                 # plans that serve a model, in send order
+arity routes order gpt-4.1 openai    # put routes first, named by provider, spec or key
+arity routes disable gpt-4.1 openai  # or enable; also routes allowance <provider> <scope> <value>
 
 # Create an isolated git-worktree thread and run a turn
 arity create 1 --dir . --model openai:gpt-4.1

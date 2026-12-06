@@ -12,3 +12,6 @@ anyhow = "1.0.104"
 arity-core = { path = "../core" }
 libc = "0.2"
 serde_json = "1.0.154"
+
+[dev-dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled"] }

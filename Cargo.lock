@@ -21,6 +21,7 @@ dependencies = [
  "anyhow",
  "arity-core",
  "libc",
+ "rusqlite",
  "serde_json",
 ]
 

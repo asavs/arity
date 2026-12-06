@@ -114,6 +114,17 @@ final class AppStore {
 
     var modelIDs: [String] { routeCatalog.map(\.modelId) }
 
+    /// Models the composer offers; ones only a signed-out ChatGPT sign-in serves are hidden.
+    var pickerModelIDs: [String] { routeCatalog.filter(\.pickable).map(\.modelId) }
+
+    /// The catalog model a wire spec belongs to; providers can name one model differently.
+    func catalogModel(for spec: String) -> String {
+        if let entry = routeCatalog.first(where: { $0.routes.contains { $0.endpoints.contains { $0.spec == spec } } }) {
+            return entry.modelId
+        }
+        return canonicalModelId(wire: spec.split(separator: ":", maxSplits: 1).last.map(String.init) ?? spec)
+    }
+
     /// Plans, order, labels and meters come from Rust; this store only holds the latest copy.
     func reloadRoutes() {
         guard let client else { return }
@@ -143,7 +154,7 @@ final class AppStore {
     }
 
     func isEnabled(_ option: UiModelOption) -> Bool {
-        routes(for: option.modelId).first { $0.endpoints.contains(option) }?.enabled ?? false
+        routes(for: catalogModel(for: option.spec)).first { $0.endpoints.contains(option) }?.enabled ?? false
     }
 
     func preferredRoute(for model: String) -> UiModelOption? {
@@ -157,7 +168,7 @@ final class AppStore {
         guard !spec.isEmpty else { return nil }
         let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { return spec }
-        let model = parts[1]
+        let model = catalogModel(for: spec)
         if routePreferences[model] != nil { return preferredRoute(for: model)?.spec }
         if let existing = models.first(where: { $0.spec == spec }) {
             return existing.ready ? spec : preferredRoute(for: model)?.spec
@@ -167,20 +178,10 @@ final class AppStore {
 
     func saveRoutes(_ ordered: [UiPlanRoute], toggled: UiPlanRoute? = nil, preferredWire: UiModelOption? = nil) {
         guard let model = ordered.first?.modelId, let client else { return }
-        var saved: [RoutePreference] = []
-        for route in ordered {
-            var wires = route.endpoints
-            if let preferredWire, let index = wires.firstIndex(of: preferredWire) {
-                wires.insert(wires.remove(at: index), at: 0)
-            }
-            let enabled = route.planId == toggled?.planId ? !route.enabled : route.enabled
-            saved.append(RoutePreference(modelId: model, provider: route.preferenceKey, enabled: enabled))
-            saved += wires.map { RoutePreference(modelId: model, provider: $0.provider, enabled: enabled) }
-        }
-        let visible = Set(saved.map(\.provider))
-        saved += (routePreferences[model] ?? []).filter { !visible.contains($0.provider) }
         do {
-            try client.setRoutePreferences(model: model, routes: saved, requestId: UUID().uuidString)
+            try client.saveRouteOrder(model: model, order: ordered.map(\.preferenceKey),
+                                      toggled: toggled?.preferenceKey, preferredWire: preferredWire?.spec,
+                                      requestId: UUID().uuidString)
             reloadRoutes()
             routeSaveError = nil
         } catch { routeSaveError = error.localizedDescription }
@@ -191,7 +192,7 @@ final class AppStore {
         guard let option = ready.first(where: \.local) ?? ready.first else {
             return models.first?.spec ?? lastUsedModel
         }
-        return preferredRoute(for: option.modelId)?.spec ?? option.spec
+        return preferredRoute(for: catalogModel(for: option.spec))?.spec ?? option.spec
     }
 
     var draftForSelectedThread: String {

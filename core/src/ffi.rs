@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::catalog::{Catalog, UiModelRoutes, is_local_url, provider_is_ready};
+use crate::catalog::{self, Catalog, LocalProbes, UiModelRoutes};
 use crate::runner::DEFAULT_SYSTEM_PROMPT;
 use crate::secrets;
 use crate::store::{LeaseRow, Store};
@@ -176,11 +176,17 @@ pub struct UiRateLimit {
     pub observed_ms: i64,
 }
 
+/// The catalog model a wire model id belongs to (see `catalog::canonical_model`).
+#[uniffi::export]
+pub fn canonical_model_id(wire: String) -> String {
+    catalog::canonical_model(&wire)
+}
+
 #[derive(uniffi::Object)]
 pub struct ArityClient {
     data_dir: PathBuf,
     worker_bin: PathBuf,
-    local_models: Mutex<HashMap<String, Vec<String>>>,
+    local_models: Mutex<LocalProbes>,
 }
 
 #[uniffi::export]
@@ -210,7 +216,7 @@ impl ArityClient {
         Ok(Arc::new(Self {
             data_dir,
             worker_bin,
-            local_models: Mutex::new(HashMap::new()),
+            local_models: Mutex::new(LocalProbes::new()),
         }))
     }
 
@@ -282,91 +288,17 @@ impl ArityClient {
     }
 
     pub fn available_models(&self) -> Result<Vec<UiModelOption>, FfiError> {
-        let store = Store::open(&self.data_dir)?;
-        let providers = store.list_providers()?;
-        let cached = self
-            .local_models
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let mut out = Vec::new();
-        for p in providers {
-            let ready = provider_is_ready(&self.data_dir, &p);
-            let local = is_local_url(&p.url);
-            let mut seen = HashSet::new();
-
-            // Prefer freshly discovered local models first if available, then configured models.
-            if let Some(live_models) = cached.get(&p.name) {
-                for m in live_models {
-                    if !m.trim().is_empty() && seen.insert(m.clone()) {
-                        out.push(UiModelOption {
-                            spec: format!("{}:{m}", p.name),
-                            provider: p.name.clone(),
-                            model_id: m.clone(),
-                            ready,
-                            local,
-                        });
-                    }
-                }
-            }
-            for m in p.models {
-                if !m.trim().is_empty() && seen.insert(m.clone()) {
-                    out.push(UiModelOption {
-                        spec: format!("{}:{m}", p.name),
-                        provider: p.name.clone(),
-                        model_id: m,
-                        ready,
-                        local,
-                    });
-                }
-            }
-        }
-        Ok(out)
+        let providers = Store::open(&self.data_dir)?.list_providers()?;
+        let probes = self.local_models.lock().map(|g| g.clone()).unwrap_or_default();
+        Ok(catalog::configured_models(&self.data_dir, &providers, &probes))
     }
 
     pub fn refresh_local_models(&self) -> Result<Vec<UiModelOption>, FfiError> {
-        let store = Store::open(&self.data_dir)?;
-        let providers = store.list_providers()?;
-        let mut discovered: HashMap<String, Vec<String>> = HashMap::new();
-
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_millis(800))
-            .timeout(Duration::from_millis(800))
-            .build()
-            .ok();
-
-        if let Some(http) = client {
-            for p in &providers {
-                if !is_local_url(&p.url) {
-                    continue;
-                }
-                let endpoint = format!("{}/models", p.url.trim_end_matches('/'));
-                if let Ok(resp) = http.get(&endpoint).send()
-                    && resp.status().is_success()
-                    && let Ok(val) = resp.json::<Value>()
-                    && let Some(arr) = val.get("data").and_then(Value::as_array)
-                {
-                    let models: Vec<String> = arr
-                        .iter()
-                        .filter_map(|item| item.get("id").and_then(Value::as_str))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    if !models.is_empty() {
-                        discovered.insert(p.name.clone(), models);
-                    }
-                }
-            }
-        }
-
+        let providers = Store::open(&self.data_dir)?.list_providers()?;
+        let probes = catalog::probe_local_models(&self.data_dir, &providers, Duration::from_millis(800));
         if let Ok(mut guard) = self.local_models.lock() {
-            for (k, v) in discovered {
-                guard.insert(k, v);
-            }
+            *guard = probes;
         }
-
         self.available_models()
     }
 
@@ -695,11 +627,12 @@ impl ArityClient {
     pub fn list_providers(&self) -> Result<Vec<UiProviderConfig>, FfiError> {
         let store = Store::open(&self.data_dir)?;
         let providers = store.list_providers()?;
+        let probes = self.local_models.lock().map(|g| g.clone()).unwrap_or_default();
         Ok(providers
             .into_iter()
             .map(|p| {
-                let ready = provider_is_ready(&self.data_dir, &p);
-                let local = is_local_url(&p.url);
+                let ready = catalog::endpoint_is_ready(&self.data_dir, &p, &probes);
+                let local = catalog::is_local_url(&p.url);
                 UiProviderConfig {
                     name: p.name,
                     url: p.url,
@@ -770,6 +703,31 @@ impl ArityClient {
             return Err(FfiError::msg("Route belongs to another model"));
         }
         Ok(Store::open(&self.data_dir)?.set_route_preferences(&model, &routes, &request_id)?)
+    }
+
+    /// Puts `order` (preference keys) first, flips `toggled`, and moves `preferred_wire` (a spec)
+    /// first within its route, then appends the `routes.ordered` entry. `arity routes` writes
+    /// through the same `catalog::save_route_order`.
+    pub fn save_route_order(
+        &self,
+        model: String,
+        order: Vec<String>,
+        toggled: Option<String>,
+        preferred_wire: Option<String>,
+        request_id: String,
+    ) -> Result<(), FfiError> {
+        let models = self.available_models()?;
+        let mut store = Store::open(&self.data_dir)?;
+        catalog::save_route_order(
+            &mut store,
+            &models,
+            &model,
+            &order,
+            toggled.as_deref(),
+            preferred_wire.as_deref(),
+            &request_id,
+        )?;
+        Ok(())
     }
 
     pub fn allowance_settings(&self) -> Result<Vec<AllowanceSetting>, FfiError> {
@@ -1449,8 +1407,80 @@ mod tests {
             )
             .unwrap();
 
+        let dead_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        client
+            .upsert_provider(
+                "local-dead".into(),
+                format!("http://127.0.0.1:{dead_port}/v1"),
+                "chat_completions".into(),
+                false,
+                "local-dead".into(),
+                None,
+                vec!["dead-model".into()],
+            )
+            .unwrap();
+        let guarded = TcpListener::bind("127.0.0.1:0").unwrap();
+        let guarded_port = guarded.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut stream, _)) = guarded.accept() {
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let authorized = String::from_utf8_lossy(&req_buf[..n])
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer local-secret");
+                let body = json!({ "data": [{ "id": "guarded-live" }] }).to_string();
+                let resp = if authorized {
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let rejecting = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rejecting_port = rejecting.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut stream, _)) = rejecting.accept() {
+                let _ = stream.read(&mut [0u8; 2048]);
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        client
+            .upsert_provider(
+                "local-rejecting".into(),
+                format!("http://127.0.0.1:{rejecting_port}/v1"),
+                "chat_completions".into(),
+                false,
+                "local-rejecting".into(),
+                None,
+                vec!["rejected-model".into()],
+            )
+            .unwrap();
+        client.set_key("local-guarded".into(), "local-secret".into()).unwrap();
+        client
+            .upsert_provider(
+                "local-guarded".into(),
+                format!("http://127.0.0.1:{guarded_port}/v1"),
+                "chat_completions".into(),
+                true,
+                "local-guarded".into(),
+                None,
+                vec![],
+            )
+            .unwrap();
+
+        let unprobed = client.available_models().unwrap();
+        assert!(unprobed.iter().any(|m| m.spec == "local-test:fallback-model" && m.local && !m.ready));
+
         let models = client.refresh_local_models().unwrap();
         assert!(models.iter().any(|m| m.spec == "local-test:local-model-live" && m.local && m.ready));
+        assert!(models.iter().any(|m| m.spec == "local-dead:dead-model" && !m.ready));
+        assert!(models.iter().any(|m| m.spec == "local-guarded:guarded-live" && m.ready));
+        assert!(models.iter().any(|m| m.spec == "local-rejecting:rejected-model" && !m.ready));
+        let dead = client.list_providers().unwrap().into_iter().find(|p| p.name == "local-dead").unwrap();
+        assert!(dead.local && !dead.ready);
         assert!(models.iter().any(|m| m.spec == "local-test:fallback-model"));
         assert!(models.iter().any(|m| m.spec == "openai:gpt-4.1" && m.ready && !m.local));
     }

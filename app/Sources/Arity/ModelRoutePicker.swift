@@ -2,7 +2,7 @@ import ArityCore
 import SwiftUI
 
 extension UiPlanRoute: Identifiable {
-    public var id: String { planId }
+    public var id: String { preferenceKey }
     var selected: UiModelOption { endpoints.first { $0.spec == spec } ?? endpoints[0] }
     var openAIKey: Bool { account == "OpenAI" && !oauth }
 }
@@ -14,7 +14,7 @@ struct ModelRoutePicker: View {
 
     var body: some View {
         Menu {
-            ForEach(store.modelIDs, id: \.self) { model in
+            ForEach(store.pickerModelIDs, id: \.self) { model in
                 let route = store.preferredRoute(for: model)
                 Button {
                     if let route { selection = route.spec }
@@ -36,9 +36,7 @@ struct ModelRoutePicker: View {
         .accessibilityValue(label)
     }
 
-    private var selectedModel: String {
-        selection.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
-    }
+    private var selectedModel: String { store.catalogModel(for: selection) }
 
     private var label: String {
         if selection.isEmpty { return "Choose model" }
@@ -56,8 +54,7 @@ struct ModelRoutesSection: View {
 
     private var model: String {
         if store.modelIDs.contains(selection) { return selection }
-        if let active = store.selectedSummary?.model,
-           let option = store.models.first(where: { $0.spec == active }) { return option.modelId }
+        if let active = store.selectedSummary?.model, !active.isEmpty { return store.catalogModel(for: active) }
         return store.modelIDs.first ?? ""
     }
 
@@ -92,6 +89,14 @@ struct ModelRoutesSection: View {
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
             }
         }
+    }
+
+    /// Why a route cannot send: a ChatGPT sign-in, a missing key, or a local server not answering.
+    private func blocker(_ route: UiPlanRoute) -> String {
+        if route.oauth { return "Sign in needed" }
+        let keyed = route.endpoints.compactMap { wire in store.providers.first { $0.name == wire.provider } }
+        if keyed.contains(where: { $0.needsKey && !store.hasKey($0.keyName) }) { return "Key needed" }
+        return route.endpoints.contains(where: \.local) ? "Not reachable" : "Key needed"
     }
 
     private func row(_ route: UiPlanRoute) -> some View {
@@ -152,7 +157,7 @@ struct ModelRoutesSection: View {
                 Text(title).fontWeight(.medium)
                 Text(route.allowance).font(.callout).foregroundStyle(.secondary)
                 if !route.ready {
-                    Text(route.oauth ? "Sign in needed" : "Key needed").font(.caption)
+                    Text(blocker(route)).font(.caption)
                 }
                 AllowanceUsage(route: route)
                 RouteDetails(route: route, routes: routes)
