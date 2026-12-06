@@ -53,6 +53,10 @@ impl DeliveryMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryKind {
+    #[serde(rename = "routes.ordered")]
+    RoutesOrdered,
+    #[serde(rename = "allowance.configured")]
+    AllowanceConfigured,
     #[serde(rename = "thread.created")]
     ThreadCreated,
     #[serde(rename = "thread.forked")]
@@ -82,6 +86,8 @@ pub enum EntryKind {
 impl EntryKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::RoutesOrdered => "routes.ordered",
+            Self::AllowanceConfigured => "allowance.configured",
             Self::ThreadCreated => "thread.created",
             Self::ThreadForked => "thread.forked",
             Self::DeliveryQueued => "delivery.queued",
@@ -99,6 +105,8 @@ impl EntryKind {
 
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         match s {
+            "routes.ordered" => Ok(Self::RoutesOrdered),
+            "allowance.configured" => Ok(Self::AllowanceConfigured),
             "thread.created" => Ok(Self::ThreadCreated),
             "thread.forked" => Ok(Self::ThreadForked),
             "delivery.queued" => Ok(Self::DeliveryQueued),
@@ -331,6 +339,26 @@ pub struct ProviderConfig {
     pub key_name: String,
     pub session_header: Option<String>,
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct RoutePreference {
+    pub model_id: String,
+    pub provider: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct AllowanceSetting {
+    pub account: String,
+    pub scope: String,
+    pub value: String,
+}
+
+#[derive(Debug, uniffi::Record)]
+pub struct DailyModelUsage {
+    pub spec: String,
+    pub tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

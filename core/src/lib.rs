@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod codec;
 pub mod ffi;
 pub mod runner;

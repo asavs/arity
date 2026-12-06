@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use arity_core::catalog::{self, Catalog};
 use arity_core::codec::ModelClient;
 use arity_core::runner::{self, DEFAULT_SYSTEM_PROMPT};
 use arity_core::secrets;
@@ -42,6 +43,7 @@ Commands:
   providers [--json]
   provider set <name> <url> --wire chat_completions|responses [--needs-key] [--key-name <k>] [--session-header <h>] [--models <m1,m2>] [--json]
   limits [<provider>] [--json]
+  routes [<model>] [--json]
   key set <name> [<key>]
   key rm <name>
   login
@@ -114,6 +116,7 @@ fn run() -> Result<()> {
                 | "providers"
                 | "provider"
                 | "limits"
+                | "routes"
                 | "key"
                 | "login"
                 | "logout"
@@ -137,6 +140,7 @@ fn run() -> Result<()> {
         "providers" => cmd_providers(&data_dir, rest),
         "provider" => cmd_provider(&data_dir, rest),
         "limits" => cmd_limits(&data_dir, rest),
+        "routes" => cmd_routes(&data_dir, rest),
         "key" => cmd_key(&data_dir, rest),
         "login" => {
             let who = secrets::codex_auth::login(&data_dir)?;
@@ -968,6 +972,7 @@ fn summarize_entry(entry: &Entry) -> String {
             entry.body["owner_pid"].as_i64().unwrap_or(0),
             entry.body["stale_pgid"],
         ),
+        EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured => entry.kind.as_str().into(),
         EntryKind::TurnFinished => format!(
             "status={} reason={} error={}",
             entry.body["status"].as_str().unwrap_or("-"),
@@ -1285,11 +1290,13 @@ fn cmd_replay_check(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut store = Store::open(data_dir)?;
     let threads_before = store.list_threads()?;
     let deliveries_before = store.list_deliveries()?;
+    let routes_before = store.list_route_preferences()?;
 
     store.rebuild_projections()?;
 
     let threads_after = store.list_threads()?;
     let deliveries_after = store.list_deliveries()?;
+    ensure!(routes_before == store.list_route_preferences()?, "replay mismatch in route preferences");
 
     ensure!(
         threads_before == threads_after,
@@ -1465,6 +1472,63 @@ fn cmd_limits(data_dir: &Path, args: &[String]) -> Result<()> {
                 "{:<14} {:<18} remaining={}/{} reset={} observed_ms={}",
                 r.provider, r.limit_name, r.remaining, r.limit_val, reset, r.observed_ms,
             );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_routes(data_dir: &Path, args: &[String]) -> Result<()> {
+    let mut model: Option<&str> = None;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other if other.starts_with('-') => bail!("unknown flag '{other}' for routes"),
+            other if model.is_none() => model = Some(other),
+            other => bail!("unexpected positional argument '{other}'"),
+        }
+    }
+
+    let store = Store::open(data_dir)?;
+    let providers = store.list_providers()?;
+    let models = catalog::configured_models(data_dir, &providers);
+    let now = now_ms();
+    let catalog = Catalog {
+        providers: &providers,
+        models: &models,
+        preferences: &store.list_route_preferences()?,
+        allowances: &store.list_allowances()?,
+        usage: &store.daily_model_usage_at(now)?,
+        limits: &store.list_route_limits()?,
+        now_ms: now,
+    };
+    let entries = match model {
+        Some(m) => vec![catalog.model(m)],
+        None => catalog.all(),
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    for entry in &entries {
+        println!("{}", entry.model_id);
+        if entry.routes.is_empty() {
+            println!("  no routes");
+        }
+        for route in &entry.routes {
+            let state = match (route.enabled, route.ready) {
+                (false, _) => "off",
+                (true, false) => "not connected",
+                (true, true) if entry.preferred_spec.as_deref() == Some(&route.spec) => "next",
+                (true, true) => "ready",
+            };
+            println!("  {:<22} {:<14} {}  [{}]", route.title, state, route.spec, route.allowance);
+            for meter in &route.meters {
+                println!(
+                    "    {}: {}/{} {} ({})",
+                    meter.label, meter.used, meter.limit, meter.unit, meter.source
+                );
+            }
         }
     }
     Ok(())

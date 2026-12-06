@@ -28,7 +28,11 @@ final class AppStore {
     }
     var selectedDetail: UiThreadDetail?
 
-    var models: [UiModelOption] = []
+    var models: [UiModelOption] = [] { didSet { reloadRoutes() } }
+    var routeCatalog: [UiModelRoutes] = []
+    var routePreferences: [String: [RoutePreference]] = [:]
+    var allowanceSettings: [AllowanceSetting] = []
+    var routeSaveError: String?
     var providers: [UiProviderConfig] = []
     var rateLimits: [UiRateLimit] = []
     var codexAccount: String?
@@ -59,14 +63,15 @@ final class AppStore {
     private var lastIntentDate: Date = .distantPast
     private var started = false
 
-    init() {
+    init(dataDirectory: String? = nil) {
         let env = ProcessInfo.processInfo.environment
-        let dataDir = Self.parseArg("--data-dir") ?? env["ARITY_HOME"]
+        let dataDir = dataDirectory ?? Self.parseArg("--data-dir") ?? env["ARITY_HOME"]
         let workerBin = Self.parseArg("--worker-bin") ?? env["ARITY_WORKER_BIN"]
         do {
             let c = try ArityClient(dataDir: dataDir, workerBin: workerBin)
             self.client = c
             self.initError = nil
+            reloadRoutes()
         } catch {
             self.client = nil
             self.initError = error.localizedDescription
@@ -107,14 +112,86 @@ final class AppStore {
         return selectedSummary?.model ?? defaultModelSpec
     }
 
+    var modelIDs: [String] { routeCatalog.map(\.modelId) }
+
+    /// Plans, order, labels and meters come from Rust; this store only holds the latest copy.
+    func reloadRoutes() {
+        guard let client else { return }
+        if let latest = try? client.routeCatalog(), latest != routeCatalog { routeCatalog = latest }
+        if let saved = try? client.routePreferences() {
+            routePreferences = Dictionary(grouping: saved, by: \.modelId)
+        }
+        if let settings = try? client.allowanceSettings() { allowanceSettings = settings }
+    }
+
+    func routes(for model: String) -> [UiPlanRoute] {
+        routeCatalog.first { $0.modelId == model }?.routes ?? []
+    }
+
+    func allowanceValue(_ route: UiPlanRoute, scope: String) -> String {
+        allowanceSettings.first { $0.account == route.planId && $0.scope == scope }?.value ?? ""
+    }
+
+    func setAllowance(_ route: UiPlanRoute, scope: String, value: String) {
+        guard let client else { return }
+        let setting = AllowanceSetting(account: route.planId, scope: scope, value: value)
+        do {
+            try client.setAllowance(setting: setting, requestId: UUID().uuidString)
+            reloadRoutes()
+            routeSaveError = nil
+        } catch { routeSaveError = error.localizedDescription }
+    }
+
+    func isEnabled(_ option: UiModelOption) -> Bool {
+        routes(for: option.modelId).first { $0.endpoints.contains(option) }?.enabled ?? false
+    }
+
+    func preferredRoute(for model: String) -> UiModelOption? {
+        guard let entry = routeCatalog.first(where: { $0.modelId == model }),
+              let spec = entry.preferredSpec else { return nil }
+        return entry.routes.lazy.flatMap(\.endpoints).first { $0.spec == spec }
+    }
+
+    /// Applies route order to a new pick. Sends on an existing thread do not go through this.
+    func resolvedSpec(_ spec: String) -> String? {
+        guard !spec.isEmpty else { return nil }
+        let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return spec }
+        let model = parts[1]
+        if routePreferences[model] != nil { return preferredRoute(for: model)?.spec }
+        if let existing = models.first(where: { $0.spec == spec }) {
+            return existing.ready ? spec : preferredRoute(for: model)?.spec
+        }
+        return spec
+    }
+
+    func saveRoutes(_ ordered: [UiPlanRoute], toggled: UiPlanRoute? = nil, preferredWire: UiModelOption? = nil) {
+        guard let model = ordered.first?.modelId, let client else { return }
+        var saved: [RoutePreference] = []
+        for route in ordered {
+            var wires = route.endpoints
+            if let preferredWire, let index = wires.firstIndex(of: preferredWire) {
+                wires.insert(wires.remove(at: index), at: 0)
+            }
+            let enabled = route.planId == toggled?.planId ? !route.enabled : route.enabled
+            saved.append(RoutePreference(modelId: model, provider: route.preferenceKey, enabled: enabled))
+            saved += wires.map { RoutePreference(modelId: model, provider: $0.provider, enabled: enabled) }
+        }
+        let visible = Set(saved.map(\.provider))
+        saved += (routePreferences[model] ?? []).filter { !visible.contains($0.provider) }
+        do {
+            try client.setRoutePreferences(model: model, routes: saved, requestId: UUID().uuidString)
+            reloadRoutes()
+            routeSaveError = nil
+        } catch { routeSaveError = error.localizedDescription }
+    }
+
     var defaultModelSpec: String {
-        if let readyLocal = models.first(where: { $0.local && $0.ready }) {
-            return readyLocal.spec
+        let ready = models.filter { $0.ready && isEnabled($0) }
+        guard let option = ready.first(where: \.local) ?? ready.first else {
+            return models.first?.spec ?? lastUsedModel
         }
-        if let ready = models.first(where: { $0.ready }) {
-            return ready.spec
-        }
-        return models.first?.spec ?? lastUsedModel
+        return preferredRoute(for: option.modelId)?.spec ?? option.spec
     }
 
     var draftForSelectedThread: String {
@@ -295,6 +372,7 @@ final class AppStore {
         guard !text.isEmpty else { return }
 
         let mode = overrideMode ?? deliveryMode
+        // A live thread keeps the route it has; route order only applies when a model is picked.
         let modelOverride = selectedModelOverride[threadId]
         let reqId = UUID().uuidString.lowercased()
 
@@ -418,6 +496,16 @@ final class AppStore {
     }
 
     // MARK: - Settings & Diagnostics
+
+    func refreshRateLimits() async {
+        guard let client else { return }
+        let latest = await Task.detached(priority: .utility) {
+            (try? client.listRateLimits(), try? client.routeCatalog())
+        }.value
+        guard !Task.isCancelled else { return }
+        if let limits = latest.0, limits != rateLimits { rateLimits = limits }
+        if let catalog = latest.1, catalog != routeCatalog { routeCatalog = catalog }
+    }
 
     func refreshSettingsData() async {
         guard let client else { return }

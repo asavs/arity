@@ -19,5 +19,6 @@ let package = Package(
             ]
         ),
         .executableTarget(name: "Arity", dependencies: ["ArityCore"]),
+        .testTarget(name: "ArityTests", dependencies: ["Arity"]),
     ]
 )

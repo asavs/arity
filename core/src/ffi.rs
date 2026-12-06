@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::catalog::{Catalog, UiModelRoutes, is_local_url, provider_is_ready};
 use crate::runner::DEFAULT_SYSTEM_PROMPT;
 use crate::secrets;
 use crate::store::{LeaseRow, Store};
 use crate::types::{
-    DeliveryMode, Entry, EntryKind, ProviderConfig, StoreError, ThreadRow, ThreadStatus, WireCodec,
+    AllowanceSetting, DailyModelUsage, DeliveryMode, Entry, EntryKind, ProviderConfig, RoutePreference, StoreError, ThreadRow, ThreadStatus, WireCodec,
     now_ms,
 };
 use crate::workspace;
@@ -115,7 +116,7 @@ pub struct UiThreadDetail {
     pub needs_work: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, uniffi::Record)]
 pub struct UiModelOption {
     pub spec: String,
     pub provider: String,
@@ -166,6 +167,7 @@ pub struct UiProviderConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct UiRateLimit {
+    pub model_id: Option<String>,
     pub provider: String,
     pub limit_name: String,
     pub limit_val: u64,
@@ -674,13 +676,15 @@ impl ArityClient {
         let mut store = Store::open(&self.data_dir)?;
         let threads_before = store.list_threads()?;
         let deliveries_before = store.list_deliveries()?;
+        let routes_before = store.list_route_preferences()?;
 
         store.rebuild_projections()?;
 
         let threads_after = store.list_threads()?;
         let deliveries_after = store.list_deliveries()?;
 
-        let ok = threads_before == threads_after && deliveries_before == deliveries_after;
+        let ok = threads_before == threads_after && deliveries_before == deliveries_after
+            && routes_before == store.list_route_preferences()?;
         Ok(UiReplayCheck {
             ok,
             threads: threads_after.len().try_into().unwrap_or(u32::MAX),
@@ -757,12 +761,55 @@ impl ArityClient {
         Ok(())
     }
 
+    pub fn route_preferences(&self) -> Result<Vec<RoutePreference>, FfiError> {
+        Ok(Store::open(&self.data_dir)?.list_route_preferences()?)
+    }
+
+    pub fn set_route_preferences(&self, model: String, routes: Vec<RoutePreference>, request_id: String) -> Result<(), FfiError> {
+        if routes.iter().any(|route| route.model_id != model) {
+            return Err(FfiError::msg("Route belongs to another model"));
+        }
+        Ok(Store::open(&self.data_dir)?.set_route_preferences(&model, &routes, &request_id)?)
+    }
+
+    pub fn allowance_settings(&self) -> Result<Vec<AllowanceSetting>, FfiError> {
+        Ok(Store::open(&self.data_dir)?.list_allowances()?)
+    }
+
+    pub fn set_allowance(&self, setting: AllowanceSetting, request_id: String) -> Result<(), FfiError> {
+        Ok(Store::open(&self.data_dir)?.set_allowance(setting, &request_id)?)
+    }
+
+    pub fn daily_model_usage(&self) -> Result<Vec<DailyModelUsage>, FfiError> {
+        Ok(Store::open(&self.data_dir)?.daily_model_usage()?)
+    }
+
+    /// Every model with its plans in preference order, labels and usage meters.
+    /// Frontends render this as given; route grouping and ordering live in `catalog`.
+    pub fn route_catalog(&self) -> Result<Vec<UiModelRoutes>, FfiError> {
+        let models = self.available_models()?;
+        let store = Store::open(&self.data_dir)?;
+        let now = now_ms();
+        Ok(Catalog {
+            providers: &store.list_providers()?,
+            models: &models,
+            preferences: &store.list_route_preferences()?,
+            allowances: &store.list_allowances()?,
+            usage: &store.daily_model_usage_at(now)?,
+            limits: &store.list_route_limits()?,
+            now_ms: now,
+        }
+        .all())
+    }
+
     pub fn list_rate_limits(&self) -> Result<Vec<UiRateLimit>, FfiError> {
         let store = Store::open(&self.data_dir)?;
-        let limits = store.list_rate_limits(None)?;
+        let mut limits: Vec<_> = store.list_rate_limits(None)?.into_iter().map(|r| (None, r)).collect();
+        limits.extend(store.list_route_limits()?.into_iter().map(|(model, r)| (Some(model), r)));
         Ok(limits
             .into_iter()
-            .map(|r| UiRateLimit {
+            .map(|(model_id, r)| UiRateLimit {
+                model_id,
                 provider: r.provider,
                 limit_name: r.limit_name,
                 limit_val: r.limit_val,
@@ -873,30 +920,7 @@ fn lease_is_live(lease: Option<&LeaseRow>) -> bool {
     lease.is_some_and(|l| l.lease_until_ms > now_ms() && Store::pid_is_alive(l.owner_pid))
 }
 
-fn is_local_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-        .unwrap_or(&lower);
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
 
-fn provider_is_ready(data_dir: &Path, p: &ProviderConfig) -> bool {
-    if p.name == "codex" {
-        secrets::codex_auth::signed_in(data_dir)
-    } else if p.needs_key {
-        secrets::keys::get(data_dir, &p.key_name).is_some()
-    } else {
-        true
-    }
-}
 
 fn random_req_id() -> String {
     let bytes: [u8; 16] = rand::random();
@@ -1149,7 +1173,7 @@ fn build_transcript_items(
             | EntryKind::ThreadStop
             | EntryKind::WorkspaceApplied
             | EntryKind::TurnClaimed
-            | EntryKind::TurnFinished => {}
+            | EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured | EntryKind::TurnFinished => {}
         }
     }
 
