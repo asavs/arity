@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use arity_core::catalog::{self, Catalog};
 use arity_core::codec::ModelClient;
+use arity_core::ffi::UiModelOption;
 use arity_core::runner::{self, DEFAULT_SYSTEM_PROMPT};
 use arity_core::secrets;
 use arity_core::store::{LeaseRow, Store};
@@ -1477,6 +1478,12 @@ fn cmd_limits(data_dir: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Configured models plus whatever local providers answer with right now.
+fn route_models(data_dir: &Path, providers: &[ProviderConfig]) -> Vec<UiModelOption> {
+    let probes = catalog::probe_local_models(providers, Duration::from_millis(800));
+    catalog::configured_models(data_dir, providers, &probes)
+}
+
 fn cmd_routes(data_dir: &Path, args: &[String]) -> Result<()> {
     let mut model: Option<&str> = None;
     let mut as_json = false;
@@ -1491,7 +1498,7 @@ fn cmd_routes(data_dir: &Path, args: &[String]) -> Result<()> {
 
     let store = Store::open(data_dir)?;
     let providers = store.list_providers()?;
-    let models = catalog::configured_models(data_dir, &providers);
+    let models = route_models(data_dir, &providers);
     let now = now_ms();
     let catalog = Catalog {
         providers: &providers,

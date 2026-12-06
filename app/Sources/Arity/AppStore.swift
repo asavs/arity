@@ -114,6 +114,9 @@ final class AppStore {
 
     var modelIDs: [String] { routeCatalog.map(\.modelId) }
 
+    /// Models the composer offers; ones only a signed-out ChatGPT sign-in serves are hidden.
+    var pickerModelIDs: [String] { routeCatalog.filter(\.pickable).map(\.modelId) }
+
     /// Plans, order, labels and meters come from Rust; this store only holds the latest copy.
     func reloadRoutes() {
         guard let client else { return }

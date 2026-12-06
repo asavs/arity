@@ -1,9 +1,11 @@
 //! Plan catalog: groups wire endpoints into plans, orders a model's routes, and builds usage meters.
 //!
 //! Pure over its inputs (including the clock) so frontends render what it returns and decide nothing.
+//! The exception is `probe_local_models`, which asks local endpoints what they serve.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -45,14 +47,61 @@ pub fn provider_is_ready(data_dir: &Path, p: &ProviderConfig) -> bool {
     }
 }
 
-/// Models listed on provider rows, without live local discovery.
-pub fn configured_models(data_dir: &Path, providers: &[ProviderConfig]) -> Vec<UiModelOption> {
+/// What each local provider answered on `GET {url}/models`: its model ids, or `None` when it
+/// did not answer. Remote providers are never probed.
+pub type LocalProbes = HashMap<String, Option<Vec<String>>>;
+
+pub fn probe_local_models(providers: &[ProviderConfig], timeout: Duration) -> LocalProbes {
+    let Ok(http) = reqwest::blocking::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+    else {
+        return LocalProbes::new();
+    };
+    providers
+        .iter()
+        .filter(|p| is_local_url(&p.url))
+        .map(|p| {
+            let endpoint = format!("{}/models", p.url.trim_end_matches('/'));
+            let models = http
+                .get(&endpoint)
+                .send()
+                .ok()
+                .filter(|resp| resp.status().is_success())
+                .and_then(|resp| resp.json::<serde_json::Value>().ok())
+                .and_then(|val| {
+                    let ids = val.get("data")?.as_array()?.iter().filter_map(|item| {
+                        let id = item.get("id")?.as_str()?.trim();
+                        (!id.is_empty()).then(|| id.to_string())
+                    });
+                    Some(ids.collect())
+                });
+            (p.name.clone(), models)
+        })
+        .collect()
+}
+
+/// Signed in or keyed, and for a local endpoint, last seen answering.
+pub fn endpoint_is_ready(data_dir: &Path, p: &ProviderConfig, probes: &LocalProbes) -> bool {
+    provider_is_ready(data_dir, p)
+        && (!is_local_url(&p.url) || probes.get(&p.name).is_some_and(Option::is_some))
+}
+
+/// Models on provider rows, after any models a local provider reported. A local provider is
+/// ready only once a probe found it answering, so a stopped MLX server never looks connected.
+pub fn configured_models(
+    data_dir: &Path,
+    providers: &[ProviderConfig],
+    probes: &LocalProbes,
+) -> Vec<UiModelOption> {
     let mut out = Vec::new();
     for p in providers {
-        let ready = provider_is_ready(data_dir, p);
         let local = is_local_url(&p.url);
+        let probe = probes.get(&p.name).and_then(Option::as_ref);
+        let ready = endpoint_is_ready(data_dir, p, probes);
         let mut seen = HashSet::new();
-        for m in &p.models {
+        for m in probe.into_iter().flatten().chain(&p.models) {
             if !m.trim().is_empty() && seen.insert(m) {
                 out.push(UiModelOption {
                     spec: format!("{}:{m}", p.name),
@@ -250,6 +299,8 @@ pub struct UiModelRoutes {
     pub routes: Vec<UiPlanRoute>,
     /// Spec of the first enabled, ready route.
     pub preferred_spec: Option<String>,
+    /// False when every route is a signed-out OAuth sign-in; the composer hides the model.
+    pub pickable: bool,
 }
 
 pub struct Catalog<'a> {
@@ -273,7 +324,8 @@ impl Catalog<'_> {
     pub fn model(&self, model: &str) -> UiModelRoutes {
         let routes = self.routes(model);
         let preferred_spec = routes.iter().find(|r| r.enabled && r.ready).map(|r| r.spec.clone());
-        UiModelRoutes { model_id: model.to_string(), routes, preferred_spec }
+        let pickable = routes.iter().any(|r| r.ready || !r.oauth);
+        UiModelRoutes { model_id: model.to_string(), routes, preferred_spec, pickable }
     }
 
     pub fn routes(&self, model: &str) -> Vec<UiPlanRoute> {
@@ -560,6 +612,24 @@ mod tests {
         assert_eq!(api.endpoints.len(), 2);
         assert_eq!((api.spec.as_str(), api.account.as_str()), ("openai:gpt-4.1", "OpenAI"));
         assert!(!routes[0].ready && routes[0].oauth);
+        assert!(catalog(&providers, &models, &[]).model("gpt-4.1").pickable);
+        let signed_out = [option("codex", "gpt-6.2-sol", false)];
+        assert!(!catalog(&providers, &signed_out, &[]).model("gpt-6.2-sol").pickable);
+    }
+
+    #[test]
+    fn local_endpoints_are_ready_only_after_answering_a_probe() {
+        let mut mlx = provider("mlx", "http://127.0.0.1:8080/v1", WireCodec::ChatCompletions, "mlx", None);
+        mlx.needs_key = false;
+        mlx.models = vec!["configured".into()];
+        let dir = std::env::temp_dir();
+        let ready = |probes: &LocalProbes| -> Vec<(String, bool)> {
+            configured_models(&dir, std::slice::from_ref(&mlx), probes).into_iter().map(|m| (m.spec, m.ready)).collect()
+        };
+        assert_eq!(ready(&LocalProbes::new()), [("mlx:configured".to_string(), false)]);
+        assert_eq!(ready(&LocalProbes::from([("mlx".into(), None)])), [("mlx:configured".to_string(), false)]);
+        let live = LocalProbes::from([("mlx".into(), Some(vec!["live".into(), "configured".into()]))]);
+        assert_eq!(ready(&live), [("mlx:live".to_string(), true), ("mlx:configured".to_string(), true)]);
     }
 
     #[test]

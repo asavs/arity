@@ -14,7 +14,7 @@ struct ModelRoutePicker: View {
 
     var body: some View {
         Menu {
-            ForEach(store.modelIDs, id: \.self) { model in
+            ForEach(store.pickerModelIDs, id: \.self) { model in
                 let route = store.preferredRoute(for: model)
                 Button {
                     if let route { selection = route.spec }
