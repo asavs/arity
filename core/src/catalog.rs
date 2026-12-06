@@ -49,11 +49,13 @@ pub fn provider_is_ready(data_dir: &Path, p: &ProviderConfig) -> bool {
     }
 }
 
-/// What each local provider answered on `GET {url}/models`: its model ids, or `None` when it
-/// did not answer. Remote providers are never probed.
+/// What each local provider answered on `GET {url}/models`: the model ids it listed (possibly
+/// none), or `None` when nothing answered. Remote providers are never probed.
 pub type LocalProbes = HashMap<String, Option<Vec<String>>>;
 
-pub fn probe_local_models(providers: &[ProviderConfig], timeout: Duration) -> LocalProbes {
+/// Sends the provider's saved key, as a send would, so a server that guards `/models` still
+/// counts as answering; whether the key itself is set stays `provider_is_ready`'s call.
+pub fn probe_local_models(data_dir: &Path, providers: &[ProviderConfig], timeout: Duration) -> LocalProbes {
     let Ok(http) = reqwest::blocking::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
@@ -65,20 +67,20 @@ pub fn probe_local_models(providers: &[ProviderConfig], timeout: Duration) -> Lo
         .iter()
         .filter(|p| is_local_url(&p.url))
         .map(|p| {
-            let endpoint = format!("{}/models", p.url.trim_end_matches('/'));
-            let models = http
-                .get(&endpoint)
-                .send()
-                .ok()
-                .filter(|resp| resp.status().is_success())
-                .and_then(|resp| resp.json::<serde_json::Value>().ok())
-                .and_then(|val| {
-                    let ids = val.get("data")?.as_array()?.iter().filter_map(|item| {
-                        let id = item.get("id")?.as_str()?.trim();
-                        (!id.is_empty()).then(|| id.to_string())
-                    });
-                    Some(ids.collect())
-                });
+            let mut request = http.get(format!("{}/models", p.url.trim_end_matches('/')));
+            if p.needs_key
+                && let Some(key) = secrets::keys::get(data_dir, &p.key_name)
+            {
+                request = request.bearer_auth(key);
+            }
+            let models = request.send().ok().map(|resp| {
+                let listed = resp.status().is_success().then(|| resp.json::<serde_json::Value>().ok()).flatten();
+                let ids = listed.as_ref().and_then(|val| val.get("data")?.as_array()).into_iter().flatten();
+                ids.filter_map(|item| item.get("id")?.as_str().map(str::trim))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            });
             (p.name.clone(), models)
         })
         .collect()

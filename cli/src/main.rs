@@ -1484,7 +1484,7 @@ fn cmd_limits(data_dir: &Path, args: &[String]) -> Result<()> {
 
 /// Configured models plus whatever local providers answer with right now.
 fn route_models(data_dir: &Path, providers: &[ProviderConfig]) -> Vec<UiModelOption> {
-    let probes = catalog::probe_local_models(providers, Duration::from_millis(800));
+    let probes = catalog::probe_local_models(data_dir, providers, Duration::from_millis(800));
     catalog::configured_models(data_dir, providers, &probes)
 }
 

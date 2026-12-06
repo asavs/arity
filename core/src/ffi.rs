@@ -289,7 +289,7 @@ impl ArityClient {
 
     pub fn refresh_local_models(&self) -> Result<Vec<UiModelOption>, FfiError> {
         let providers = Store::open(&self.data_dir)?.list_providers()?;
-        let probes = catalog::probe_local_models(&providers, Duration::from_millis(800));
+        let probes = catalog::probe_local_models(&self.data_dir, &providers, Duration::from_millis(800));
         if let Ok(mut guard) = self.local_models.lock() {
             *guard = probes;
         }
@@ -1413,12 +1413,45 @@ mod tests {
                 vec!["dead-model".into()],
             )
             .unwrap();
+        let guarded = TcpListener::bind("127.0.0.1:0").unwrap();
+        let guarded_port = guarded.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut stream, _)) = guarded.accept() {
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let authorized = String::from_utf8_lossy(&req_buf[..n])
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer local-secret");
+                let body = json!({ "data": [{ "id": "guarded-live" }] }).to_string();
+                let resp = if authorized {
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        client.set_key("local-guarded".into(), "local-secret".into()).unwrap();
+        client
+            .upsert_provider(
+                "local-guarded".into(),
+                format!("http://127.0.0.1:{guarded_port}/v1"),
+                "chat_completions".into(),
+                true,
+                "local-guarded".into(),
+                None,
+                vec![],
+            )
+            .unwrap();
+
         let unprobed = client.available_models().unwrap();
         assert!(unprobed.iter().any(|m| m.spec == "local-test:fallback-model" && m.local && !m.ready));
 
         let models = client.refresh_local_models().unwrap();
         assert!(models.iter().any(|m| m.spec == "local-test:local-model-live" && m.local && m.ready));
         assert!(models.iter().any(|m| m.spec == "local-dead:dead-model" && !m.ready));
+        assert!(models.iter().any(|m| m.spec == "local-guarded:guarded-live" && m.ready));
         let dead = client.list_providers().unwrap().into_iter().find(|p| p.name == "local-dead").unwrap();
         assert!(dead.local && !dead.ready);
         assert!(models.iter().any(|m| m.spec == "local-test:fallback-model"));
