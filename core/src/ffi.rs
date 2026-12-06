@@ -163,6 +163,11 @@ pub struct UiProviderConfig {
     pub models: Vec<String>,
     pub ready: bool,
     pub local: bool,
+    /// The account and plan this provider's endpoint belongs to (see `catalog::Plan`), so
+    /// Settings can group providers that serve no models yet.
+    pub account: String,
+    pub plan_id: String,
+    pub plan_title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -633,7 +638,12 @@ impl ArityClient {
             .map(|p| {
                 let ready = catalog::endpoint_is_ready(&self.data_dir, &p, &probes);
                 let local = catalog::is_local_url(&p.url);
+                let plan = catalog::Plan::of(&p);
+                let (account, plan_title) = (plan.account(&p), plan.title(&p));
                 UiProviderConfig {
+                    account,
+                    plan_id: plan.id,
+                    plan_title,
                     name: p.name,
                     url: p.url,
                     wire: p.wire.as_str().to_string(),
@@ -1481,6 +1491,16 @@ mod tests {
         assert!(models.iter().any(|m| m.spec == "local-rejecting:rejected-model" && !m.ready));
         let dead = client.list_providers().unwrap().into_iter().find(|p| p.name == "local-dead").unwrap();
         assert!(dead.local && !dead.ready);
+        let providers = client.list_providers().unwrap();
+        let by_name = |name: &str| providers.iter().find(|p| p.name == name).unwrap().clone();
+        let (api, chat, codex) = (by_name("openai"), by_name("openai-chat"), by_name("codex"));
+        assert_eq!((api.account.as_str(), api.plan_title.as_str()), ("OpenAI", "OpenAI API key"));
+        assert_eq!(api.plan_id, chat.plan_id);
+        assert_eq!((codex.account.as_str(), codex.plan_title.as_str()), ("OpenAI", "ChatGPT"));
+        let (zen, go) = (by_name("opencode"), by_name("opencode-go"));
+        assert_eq!((zen.account.as_str(), go.account.as_str()), ("OpenCode", "OpenCode"));
+        assert_ne!(zen.plan_id, go.plan_id);
+        assert_eq!(by_name("mlx").account, "This Mac");
         assert!(models.iter().any(|m| m.spec == "local-test:fallback-model"));
         assert!(models.iter().any(|m| m.spec == "openai:gpt-4.1" && m.ready && !m.local));
     }

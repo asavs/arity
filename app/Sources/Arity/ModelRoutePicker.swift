@@ -4,7 +4,6 @@ import SwiftUI
 extension UiPlanRoute: Identifiable {
     public var id: String { preferenceKey }
     var selected: UiModelOption { endpoints.first { $0.spec == spec } ?? endpoints[0] }
-    var openAIKey: Bool { account == "OpenAI" && !oauth }
 }
 
 /// The composer selects a model. Settings owns its ordered routes.
@@ -44,19 +43,16 @@ struct ModelRoutePicker: View {
     }
 }
 
-struct ModelRoutesSection: View {
+/// One model's routes in send order, shown when its row is expanded in Settings. Drag handles
+/// appear only where there is something to reorder, and wire pickers only where a route has
+/// more than one wire.
+struct RouteOrderList: View {
     @Environment(AppStore.self) private var store
-    @State private var selection = ""
+    let model: String
     @State private var dragOrder: [UiPlanRoute]?
     @GestureState private var dragging: String?
     @FocusState private var focusedHandle: String?
     @State private var bounds: [String: CGRect] = [:]
-
-    private var model: String {
-        if store.modelIDs.contains(selection) { return selection }
-        if let active = store.selectedSummary?.model, !active.isEmpty { return store.catalogModel(for: active) }
-        return store.modelIDs.first ?? ""
-    }
 
     private var routes: [UiPlanRoute] { store.routes(for: model) }
 
@@ -65,102 +61,44 @@ struct ModelRoutesSection: View {
     }
 
     var body: some View {
-        Section("Models & Routes") {
-            if model.isEmpty {
-                Text("No models available").foregroundStyle(.secondary)
-            } else {
-                Picker("Model", selection: Binding(get: { model }, set: { selection = $0 })) {
-                    ForEach(store.modelIDs, id: \.self) { Text($0).tag($0) }
+        VStack(alignment: .leading, spacing: 8) {
+            if routes.count > 1 {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("New chats use").foregroundStyle(.secondary)
+                    Text(next?.title ?? "Enable a connected route to send")
+                        .fontWeight(.medium)
                 }
-                LabeledContent("New chats use", value: next.map { "\($0.title) · \($0.allowance)" }
-                               ?? "Enable a connected route to send")
-                ForEach(dragOrder ?? routes) { route in
-                    row(route).id(route.modelId + "/" + route.id)
-                }
+                .font(.callout)
             }
-            if let error = store.routeSaveError { Text(error).foregroundStyle(.secondary) }
+            ForEach(dragOrder ?? routes) { route in
+                row(route).id(route.modelId + "/" + route.id)
+            }
+            if let error = store.routeSaveError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
         }
         .onChange(of: dragging) { _, source in
             if source == nil { dragOrder = nil }
         }
-        .task {
-            while !Task.isCancelled {
-                await store.refreshRateLimits()
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
-            }
-        }
-    }
-
-    /// Why a route cannot send: a ChatGPT sign-in, a missing key, or a local server not answering.
-    private func blocker(_ route: UiPlanRoute) -> String {
-        if route.oauth { return "Sign in needed" }
-        let keyed = route.endpoints.compactMap { wire in store.providers.first { $0.name == wire.provider } }
-        if keyed.contains(where: { $0.needsKey && !store.hasKey($0.keyName) }) { return "Key needed" }
-        return route.endpoints.contains(where: \.local) ? "Not reachable" : "Key needed"
     }
 
     private func row(_ route: UiPlanRoute) -> some View {
         let enabled = route.enabled
         let group = routes.filter { $0.enabled == enabled }
         let title = route.title
-        return HStack(alignment: .top, spacing: 8) {
-            VStack(spacing: 2) {
-                ForEach(0..<3) { _ in
-                    HStack(spacing: 2) {
-                        ForEach(0..<3) { _ in Circle().frame(width: 3, height: 3) }
-                    }
-                }
+        return HStack(alignment: .center, spacing: 8) {
+            if group.count > 1 {
+                handle(route, in: group, title: title)
+            } else if routes.count > 1 {
+                Color.clear.frame(width: 24, height: 1)
             }
-            .foregroundStyle(.secondary)
-            .opacity(group.count > 1 ? 1 : 0.5)
-            .frame(width: 40, height: 44)
-            .contentShape(Rectangle())
-            .focusable(group.count > 1)
-            .focused($focusedHandle, equals: route.id)
-            .onKeyPress(.upArrow) { step(route, in: group, by: -1); return .handled }
-            .onKeyPress(.downArrow) { step(route, in: group, by: 1); return .handled }
-            .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
-                .updating($dragging) { _, state, _ in state = route.id }
-                .onChanged { drag in
-                    guard group.count > 1 else { return }
-                    var ordered = dragOrder ?? routes
-                    guard let from = ordered.firstIndex(of: route),
-                          let to = ordered.indices.first(where: { i in
-                              guard ordered[i].enabled == enabled,
-                                    let frame = bounds[ordered[i].id],
-                                    frame.minY...frame.maxY ~= drag.location.y else { return false }
-                              return i < from && drag.location.y <= frame.midY ||
-                                     i > from && drag.location.y >= frame.midY
-                          }) else { return }
-                    ordered.insert(ordered.remove(at: from), at: to)
-                    dragOrder = ordered
-                }
-                .onEnded { _ in
-                    if let dragOrder, dragOrder != routes { store.saveRoutes(dragOrder) }
-                    dragOrder = nil
-                })
-            .accessibilityLabel("Reorder \(title)")
-            .help("Drag to reorder \(title)")
-            .contextMenu {
-                ForEach([-1, 1], id: \.self) { offset in
-                    Button(offset < 0 ? "Move Up" : "Move Down") {
-                        step(route, in: group, by: offset)
-                    }
-                    .disabled(offset < 0 ? route == group.first : route == group.last)
-                }
-            }
-            .accessibilityAdjustableAction { direction in
-                step(route, in: group, by: direction == .increment ? -1 : 1)
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title).fontWeight(.medium)
-                Text(route.allowance).font(.callout).foregroundStyle(.secondary)
-                if !route.ready {
-                    Text(blocker(route)).font(.caption)
+                Text(route.ready ? route.allowance : store.blocker(route))
+                    .font(.caption).foregroundStyle(.secondary)
+                if route.endpoints.count > 1 {
+                    WirePicker(route: route, routes: routes)
                 }
-                AllowanceUsage(route: route)
-                RouteDetails(route: route, routes: routes)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Toggle("Use \(title) for \(route.modelId)", isOn: Binding(get: { enabled }, set: { on in
@@ -171,11 +109,61 @@ struct ModelRoutesSection: View {
                 store.saveRoutes(ordered, toggled: route)
             }))
             .toggleStyle(.switch)
-            .controlSize(.small)
+            .controlSize(.mini)
             .labelsHidden()
         }
-        .padding(.vertical, 4)
+        .opacity(enabled ? 1 : 0.6)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bounds[route.id] = $0 }
+    }
+
+    private func handle(_ route: UiPlanRoute, in group: [UiPlanRoute], title: String) -> some View {
+        let enabled = route.enabled
+        return VStack(spacing: 2) {
+            ForEach(0..<3) { _ in
+                HStack(spacing: 2) {
+                    ForEach(0..<3) { _ in Circle().frame(width: 3, height: 3) }
+                }
+            }
+        }
+        .foregroundStyle(.secondary)
+        .frame(width: 24, height: 32)
+        .contentShape(Rectangle())
+        .focusable()
+        .focused($focusedHandle, equals: route.id)
+        .onKeyPress(.upArrow) { step(route, in: group, by: -1); return .handled }
+        .onKeyPress(.downArrow) { step(route, in: group, by: 1); return .handled }
+        .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .updating($dragging) { _, state, _ in state = route.id }
+            .onChanged { drag in
+                var ordered = dragOrder ?? routes
+                guard let from = ordered.firstIndex(of: route),
+                      let to = ordered.indices.first(where: { i in
+                          guard ordered[i].enabled == enabled,
+                                let frame = bounds[ordered[i].id],
+                                frame.minY...frame.maxY ~= drag.location.y else { return false }
+                          return i < from && drag.location.y <= frame.midY ||
+                                 i > from && drag.location.y >= frame.midY
+                      }) else { return }
+                ordered.insert(ordered.remove(at: from), at: to)
+                dragOrder = ordered
+            }
+            .onEnded { _ in
+                if let dragOrder, dragOrder != routes { store.saveRoutes(dragOrder) }
+                dragOrder = nil
+            })
+        .accessibilityLabel("Reorder \(title)")
+        .help("Drag or use ↑/↓ to reorder \(title)")
+        .contextMenu {
+            ForEach([-1, 1], id: \.self) { offset in
+                Button(offset < 0 ? "Move Up" : "Move Down") {
+                    step(route, in: group, by: offset)
+                }
+                .disabled(offset < 0 ? route == group.first : route == group.last)
+            }
+        }
+        .accessibilityAdjustableAction { direction in
+            step(route, in: group, by: direction == .increment ? -1 : 1)
+        }
     }
 
     private func step(_ route: UiPlanRoute, in group: [UiPlanRoute], by offset: Int) {
@@ -187,12 +175,11 @@ struct ModelRoutesSection: View {
     }
 }
 
-private struct RouteDetails: View {
+/// Responses or Chat Completions, for a route reachable over more than one wire.
+private struct WirePicker: View {
     @Environment(AppStore.self) private var store
     let route: UiPlanRoute
     let routes: [UiPlanRoute]
-    @State private var expanded = false
-    @State private var allowance = ""
 
     private func wire(_ endpoint: UiModelOption) -> String {
         let codec = store.providers.first { $0.name == endpoint.provider }?.wire
@@ -203,87 +190,61 @@ private struct RouteDetails: View {
         }
     }
 
-    private var active: UiModelOption { route.selected }
-
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                if route.endpoints.count > 1 {
-                    Picker("Wire protocol", selection: Binding(get: { active.spec }, set: { spec in
-                        if let endpoint = route.endpoints.first(where: { $0.spec == spec }) {
-                            store.saveRoutes(routes, preferredWire: endpoint)
-                        }
-                    })) {
-                        ForEach(route.endpoints, id: \.spec) { endpoint in
-                            Text(wire(endpoint) + (route.endpoints.filter { wire($0) == wire(endpoint) }.count > 1
-                                ? " · " + endpoint.provider : "")).tag(endpoint.spec)
-                        }
-                    }
-                }
-                if route.complimentaryPool != nil {
-                    Picker("Daily allowance", selection: Binding(
-                        get: { store.allowanceValue(route, scope: "daily-tier") },
-                        set: { store.setAllowance(route, scope: "daily-tier", value: $0) }
-                    )) {
-                        Text("Enrollment unknown").tag("")
-                        Text("API billing only").tag("paid")
-                        Text("Enrolled · tiers 1–2").tag("lower")
-                        Text("Enrolled · tiers 3–5").tag("higher")
-                    }
-                    Text("Select the enrollment already active for this key’s project. This setting only tracks usage in Arity.")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if !route.oauth && !route.openAIKey && route.selected.provider != "mlx" {
-                    HStack {
-                        TextField("Allowance for this model", text: $allowance)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Save") {
-                            store.setAllowance(route, scope: "model/" + route.modelId,
-                                               value: allowance.trimmingCharacters(in: .whitespacesAndNewlines))
-                        }
-                        .disabled(allowance == store.allowanceValue(route, scope: "model/" + route.modelId))
-                    }
-                    .onAppear { allowance = store.allowanceValue(route, scope: "model/" + route.modelId) }
-                }
-                LabeledContent("Provider", value: active.provider)
+        Picker("Wire", selection: Binding(get: { route.selected.spec }, set: { spec in
+            if let endpoint = route.endpoints.first(where: { $0.spec == spec }) {
+                store.saveRoutes(routes, preferredWire: endpoint)
             }
-            .padding(.vertical, 4)
-        } label: {
-            Text("Wire · " + wire(active)).font(.caption).foregroundStyle(.secondary)
+        })) {
+            ForEach(route.endpoints, id: \.spec) { endpoint in
+                Text(wire(endpoint) + (route.endpoints.filter { wire($0) == wire(endpoint) }.count > 1
+                    ? " · " + endpoint.provider : "")).tag(endpoint.spec)
+            }
         }
+        .pickerStyle(.segmented)
         .controlSize(.small)
+        .fixedSize()
     }
 }
 
-private struct AllowanceUsage: View {
-    let route: UiPlanRoute
+/// Usage windows as bars: locally counted daily tokens and windows the provider reported.
+struct MeterList: View {
+    let meters: [UiMeter]
+
+    private func compact(_ value: UInt64) -> String {
+        Int(clamping: value).formatted(.number.notation(.compactName))
+    }
 
     var body: some View {
-        if route.meters.isEmpty && route.selected.provider != "mlx" {
-            Text("Usage and reset unavailable").font(.caption).foregroundStyle(.secondary)
-        }
         TimelineView(.periodic(from: .now, by: 10)) { clock in
-            ForEach(route.meters, id: \.id) { meter in
-                let counted = meter.source == "arity"
-                let reset = meter.resetsAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-                if meter.limit > 0 {
-                    ProgressView(value: Double(min(meter.used, meter.limit)), total: Double(meter.limit))
-                        .accessibilityLabel(counted ? "Daily token usage in Arity" : meter.label)
-                }
-                if counted {
-                    Text("\(meter.used.formatted()) / \(meter.limit.formatted()) tokens in Arity · Resets 00:00 UTC")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .help("Local usage across models in this daily pool. OpenAI determines which requests qualify.")
-                } else {
-                    let amount = meter.unit == "percent"
-                        ? "\((Double(meter.used) * 100 / Double(max(meter.limit, 1))).formatted())% used"
-                        : "\(meter.used.formatted()) / \(meter.limit.formatted())"
-                    HStack {
-                        Text("\(meter.label) · \(amount)")
-                        Spacer()
-                        Text(reset.map { $0 <= clock.date ? "Reset passed" : "Resets \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Reset unavailable")
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(meters, id: \.id) { meter in
+                    let counted = meter.source == "arity"
+                    let reset = meter.resetsAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+                    VStack(alignment: .leading, spacing: 2) {
+                        if meter.limit > 0 {
+                            ProgressView(value: Double(min(meter.used, meter.limit)), total: Double(meter.limit))
+                                .controlSize(.small)
+                                .accessibilityLabel(counted ? "Daily token usage in Arity" : meter.label)
+                        }
+                        if counted {
+                            let pool = meter.id.split(separator: ":").last.map { " · \($0)" } ?? ""
+                            Text("\(compact(meter.used)) / \(compact(meter.limit)) daily tokens\(pool) · resets 00:00 UTC")
+                                .help("Counted locally across models in this pool. OpenAI decides which requests qualify.")
+                        } else {
+                            let amount = meter.unit == "percent"
+                                ? "\((Double(meter.used) * 100 / Double(max(meter.limit, 1))).formatted(.number.precision(.fractionLength(0))))% used"
+                                : "\(compact(meter.used)) / \(compact(meter.limit))"
+                            HStack {
+                                Text("\(meter.label) · \(amount)")
+                                Spacer()
+                                Text(reset.map { $0 <= clock.date ? "Reset passed" : "Resets \($0.formatted(date: .omitted, time: .shortened))" } ?? "")
+                            }
+                            .help(meter.observedMs.map { "Last reported \(Date(timeIntervalSince1970: Double($0) / 1000).formatted())" } ?? "")
+                        }
                     }
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    .help(meter.observedMs.map { "Last reported \(Date(timeIntervalSince1970: Double($0) / 1000).formatted())" } ?? "")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
                 }
             }
         }
