@@ -1432,6 +1432,26 @@ mod tests {
                 let _ = stream.write_all(resp.as_bytes());
             }
         });
+        let rejecting = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rejecting_port = rejecting.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut stream, _)) = rejecting.accept() {
+                let _ = stream.read(&mut [0u8; 2048]);
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        client
+            .upsert_provider(
+                "local-rejecting".into(),
+                format!("http://127.0.0.1:{rejecting_port}/v1"),
+                "chat_completions".into(),
+                false,
+                "local-rejecting".into(),
+                None,
+                vec!["rejected-model".into()],
+            )
+            .unwrap();
         client.set_key("local-guarded".into(), "local-secret".into()).unwrap();
         client
             .upsert_provider(
@@ -1452,6 +1472,7 @@ mod tests {
         assert!(models.iter().any(|m| m.spec == "local-test:local-model-live" && m.local && m.ready));
         assert!(models.iter().any(|m| m.spec == "local-dead:dead-model" && !m.ready));
         assert!(models.iter().any(|m| m.spec == "local-guarded:guarded-live" && m.ready));
+        assert!(models.iter().any(|m| m.spec == "local-rejecting:rejected-model" && !m.ready));
         let dead = client.list_providers().unwrap().into_iter().find(|p| p.name == "local-dead").unwrap();
         assert!(dead.local && !dead.ready);
         assert!(models.iter().any(|m| m.spec == "local-test:fallback-model"));

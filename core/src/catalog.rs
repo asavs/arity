@@ -53,8 +53,8 @@ pub fn provider_is_ready(data_dir: &Path, p: &ProviderConfig) -> bool {
 /// none), or `None` when nothing answered. Remote providers are never probed.
 pub type LocalProbes = HashMap<String, Option<Vec<String>>>;
 
-/// Sends the provider's saved key, as a send would, so a server that guards `/models` still
-/// counts as answering; whether the key itself is set stays `provider_is_ready`'s call.
+/// Sends the provider's saved key, as a send would, so a server that guards `/models` answers.
+/// Only a successful response counts: a rejected key or a missing route is not a live endpoint.
 pub fn probe_local_models(data_dir: &Path, providers: &[ProviderConfig], timeout: Duration) -> LocalProbes {
     let Ok(http) = reqwest::blocking::Client::builder()
         .connect_timeout(timeout)
@@ -73,8 +73,8 @@ pub fn probe_local_models(data_dir: &Path, providers: &[ProviderConfig], timeout
             {
                 request = request.bearer_auth(key);
             }
-            let models = request.send().ok().map(|resp| {
-                let listed = resp.status().is_success().then(|| resp.json::<serde_json::Value>().ok()).flatten();
+            let models = request.send().ok().filter(|resp| resp.status().is_success()).map(|resp| {
+                let listed = resp.json::<serde_json::Value>().ok();
                 let ids = listed.as_ref().and_then(|val| val.get("data")?.as_array()).into_iter().flatten();
                 ids.filter_map(|item| item.get("id")?.as_str().map(str::trim))
                     .filter(|id| !id.is_empty())
