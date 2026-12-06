@@ -643,20 +643,23 @@ impl Catalog<'_> {
 /// The rows that apply to canonical `model`, rewritten under it. Rows saved before folding sit
 /// under a wire id and apply until the model has rows of its own; a plan key there names that
 /// wire's route.
+/// Two wire ids can each hold a row for one provider; the first wins, as it does on read.
 fn saved_rows(model: &str, preferences: &[RoutePreference]) -> Vec<RoutePreference> {
     let own = preferences.iter().any(|p| p.model_id == model);
-    preferences
-        .iter()
-        .filter(|p| if own { p.model_id == model } else { canonical_model(&p.model_id) == model })
-        .map(|p| RoutePreference {
-            model_id: model.to_string(),
-            provider: match p.model_id != model && p.provider.starts_with(":plan:") {
-                true => format!("{}:{}", p.provider, p.model_id),
-                false => p.provider.clone(),
-            },
-            enabled: p.enabled,
-        })
-        .collect()
+    let mut rows: Vec<RoutePreference> = Vec::new();
+    for p in preferences {
+        if !(if own { p.model_id == model } else { canonical_model(&p.model_id) == model }) {
+            continue;
+        }
+        let provider = match p.model_id != model && p.provider.starts_with(":plan:") {
+            true => format!("{}:{}", p.provider, p.model_id),
+            false => p.provider.clone(),
+        };
+        if !rows.iter().any(|r| r.provider == provider) {
+            rows.push(RoutePreference { model_id: model.to_string(), provider, enabled: p.enabled });
+        }
+    }
+    rows
 }
 
 /// Preference rows for `model` once its routes take the order of `ordered`, with `toggled`
@@ -944,6 +947,11 @@ mod tests {
         assert!(saved.contains(&pref("kimi-k3", &format!("{zen}:moonshotai/Kimi-K3"), false)));
         let entry = catalog(&providers, &models, &saved).model("kimi-k3");
         assert!(!entry.routes.iter().find(|r| r.title == "OpenCode Zen").unwrap().enabled);
+
+        // Two legacy wire ids with a row for one unshown provider save once.
+        let twice = [pref("Kimi-K3", "opencode", false), pref("moonshotai/kimi-k3", "opencode", true)];
+        let saved = ordered_preferences("kimi-k3", &shown, None, None, &twice);
+        assert_eq!(saved.iter().filter(|p| p.provider == "opencode").count(), 1);
     }
 
     #[test]
