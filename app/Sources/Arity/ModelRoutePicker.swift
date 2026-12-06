@@ -91,6 +91,14 @@ struct ModelRoutesSection: View {
         }
     }
 
+    /// Why a route cannot send: a ChatGPT sign-in, a missing key, or a local server not answering.
+    private func blocker(_ route: UiPlanRoute) -> String {
+        if route.oauth { return "Sign in needed" }
+        let keyed = route.endpoints.compactMap { wire in store.providers.first { $0.name == wire.provider } }
+        if keyed.contains(where: { $0.needsKey && !store.hasKey($0.keyName) }) { return "Key needed" }
+        return route.endpoints.contains(where: \.local) ? "Not reachable" : "Key needed"
+    }
+
     private func row(_ route: UiPlanRoute) -> some View {
         let enabled = route.enabled
         let group = routes.filter { $0.enabled == enabled }
@@ -149,7 +157,7 @@ struct ModelRoutesSection: View {
                 Text(title).fontWeight(.medium)
                 Text(route.allowance).font(.callout).foregroundStyle(.secondary)
                 if !route.ready {
-                    Text(route.oauth ? "Sign in needed" : "Key needed").font(.caption)
+                    Text(blocker(route)).font(.caption)
                 }
                 AllowanceUsage(route: route)
                 RouteDetails(route: route, routes: routes)
