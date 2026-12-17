@@ -32,18 +32,19 @@ struct PlanName: View {
 struct BrandMark: View {
     let name: String
     var size: CGFloat = 16
-    static let calendar = template("Subscription")
+    static let calendar = load("Subscription")
 
-    fileprivate static func template(_ name: String) -> NSImage? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "Marks"),
+    private static func load(_ name: String) -> NSImage? {
+        let portrait = name == "Nous"
+        guard let url = Bundle.main.url(forResource: name, withExtension: portrait ? "png" : "svg", subdirectory: "Marks"),
               let image = NSImage(contentsOf: url) else { return nil }
-        image.isTemplate = true
+        image.isTemplate = !portrait
         return image
     }
 
     private static let marks = Dictionary(uniqueKeysWithValues:
         ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"].compactMap { name in
-            template(name).map { (name, $0) }
+            load(name).map { (name, $0) }
         }
     )
 
