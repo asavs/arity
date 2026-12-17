@@ -183,7 +183,11 @@ private struct ProviderList: View {
                         }
                     case .openAI(let plan):
                         if plan.ready {
-                            ForEach(store.meters(forPlan: plan.id), id: \.id) { meter in
+                            let meters = store.meters(forPlan: plan.id)
+                            if plan.oauth && meters.isEmpty {
+                                UnreportedUsage(plan: plan).padding(.leading, 25)
+                            }
+                            ForEach(meters, id: \.id) { meter in
                                 MeterSummary(meter: meter, color: PlanStyle(plan.title).color)
                                     .padding(.leading, 25).padding(.vertical, 5)
                             }
@@ -240,6 +244,17 @@ private extension AccountPlan {
     }
 }
 
+private struct UnreportedUsage: View {
+    let plan: AccountPlan
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            RemainingBar(meter: nil, color: PlanStyle(plan.title).color)
+            Text("Usage not reported").font(.callout).foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct OpenAIPlanDetail: View {
     @Environment(AppStore.self) private var store
     let plan: AccountPlan
@@ -277,6 +292,8 @@ private struct OpenAIPlanDetail: View {
             if plan.ready && !limits.isEmpty {
                 MeterList(meters: limits, style: PlanStyle(plan.title))
                     .padding(.leading, plan.oauth ? 0 : 22)
+            } else if plan.ready && plan.oauth {
+                UnreportedUsage(plan: plan)
             }
         }
     }
@@ -310,8 +327,7 @@ private struct PlanRow: View {
             if !meters.isEmpty {
                 MeterList(meters: meters, style: PlanStyle(plan.title))
             } else if plan.ready && !plan.local {
-                RemainingBar(meter: nil, color: PlanStyle(plan.title).color)
-                Text("Usage not reported").font(.callout).foregroundStyle(.secondary)
+                UnreportedUsage(plan: plan)
             }
         }
     }
