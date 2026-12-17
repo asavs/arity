@@ -30,28 +30,40 @@ struct PlanName: View {
 }
 
 struct BrandMark: View {
+    @Environment(\.colorScheme) private var scheme
     let name: String
     var size: CGFloat = 16
-    static let calendar = load("Subscription")
-
-    private static func load(_ name: String) -> NSImage? {
-        let portrait = name == "Nous"
-        guard let url = Bundle.main.url(forResource: name, withExtension: portrait ? "png" : "svg", subdirectory: "Marks"),
+    static let calendar: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "Subscription", withExtension: "svg", subdirectory: "Marks"),
               let image = NSImage(contentsOf: url) else { return nil }
-        image.isTemplate = !portrait
+        image.isTemplate = true
         return image
+    }()
+
+    private static func load(_ name: String, theme: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Marks/\(theme)") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
     }
 
-    private static let marks = Dictionary(uniqueKeysWithValues:
-        ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"].compactMap { name in
-            load(name).map { (name, $0) }
+    private static let marks: [String: (light: NSImage, dark: NSImage)] = {
+        var images: [String: (NSImage, NSImage)] = [:]
+        for name in ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"] {
+            let asset = name == "Nous" ? "nousresearch" : name.lowercased()
+            guard let light = load(asset, theme: "light") else { continue }
+            images[name] = (light, name == "Nous" ? light : load(asset, theme: "dark") ?? light)
         }
-    )
+        return images
+    }()
 
     var body: some View {
         Group {
             if let mark = Self.marks[name] {
-                Image(nsImage: mark).resizable().scaledToFit()
+                Image(nsImage: scheme == .dark ? mark.dark : mark.light)
+                    .renderingMode(.original).resizable().scaledToFit()
+                    .background(name == "Nous" && scheme == .dark ? Color.white : .clear,
+                                in: RoundedRectangle(cornerRadius: size * 0.16))
             } else if name == "This Mac" {
                 Image(systemName: "desktopcomputer").resizable().scaledToFit()
             } else {
