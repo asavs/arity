@@ -137,6 +137,28 @@ import Testing
 }
 
 @MainActor
+@Test func planTilesAndCoverageRespectAccessKindAndDisplayedPools() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    store.providers = try client.listProviders()
+    let openAI = try #require(store.accounts.first { $0.id == "OpenAI" })
+    let api = try #require(openAI.plans.first { $0.keyed })
+    let chat = try #require(openAI.plans.first { $0.oauth })
+    #expect(api.setupTitle(among: openAI.plans) == "API")
+    #expect(chat.setupTitle(among: openAI.plans) == "Subscription")
+    let openCode = try #require(store.accounts.first { $0.id == "OpenCode" })
+    #expect(Set(openCode.plans.map { $0.setupTitle(among: openCode.plans) }) == ["API", "Subscription"])
+    store.setAllowance(planId: api.id, scope: "daily-tier", value: "lower")
+    let pools = Set(store.meters(forPlan: api.id).compactMap(\.dailyPool))
+    #expect(store.coveredModels(for: api).count == 3)
+    #expect(store.coveredModels(for: api, excludingPools: pools).isEmpty)
+    #expect(store.coveredModels(for: api, excludingPools: ["small"]).map(\.modelId) == ["gpt-4.1"])
+    #expect(store.coveredModels(for: chat).count == 2)
+}
+
+@MainActor
 @Test func poolDisplayOrderSurvivesRelaunchWithoutChangingRoutesOrEligibility() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

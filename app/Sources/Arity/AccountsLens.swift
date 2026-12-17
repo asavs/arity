@@ -49,6 +49,13 @@ struct AccountPlan: Identifiable, Equatable {
     }
 
     var keyName: String? { providers.first(where: \.needsKey)?.keyName }
+
+    func setupTitle(among choices: [AccountPlan]) -> String {
+        guard let kind else { return accessTitle }
+        let label = kind == .subscription ? "Subscription" : "API"
+        guard choices.contains(where: { $0.id != id && $0.kind == kind }) else { return label }
+        return "\(label) · \(providers.first?.name ?? title)"
+    }
 }
 
 struct Account: Identifiable, Equatable {
@@ -108,8 +115,11 @@ extension AppStore {
         }
     }
 
-    func coveredModels(for plan: AccountPlan) -> [UiModelRoutes] {
-        routeCatalog.filter { model in model.routes.contains { $0.planId == plan.id } }
+    func coveredModels(for plan: AccountPlan, excludingPools pools: Set<String> = []) -> [UiModelRoutes] {
+        let listed = Set(pools.flatMap { models(inPool: $0, planId: plan.id) })
+        return routeCatalog.filter { model in
+            !listed.contains(model.modelId) && model.routes.contains { $0.planId == plan.id }
+        }
     }
 
     func models(inPool pool: String, planId: String) -> [String] {

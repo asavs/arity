@@ -4,7 +4,6 @@ import SwiftUI
 struct PlanName: View {
     let title: String
     let kind: PlanKind?
-    private static let calendar = BrandMark.template("Subscription")
 
     var body: some View {
         HStack(spacing: 6) {
@@ -13,7 +12,7 @@ struct PlanName: View {
                 let subscription = kind == .subscription
                 let label = subscription ? "Subscription" : "API key"
                 Group {
-                    if subscription, let image = Self.calendar {
+                    if subscription, let image = BrandMark.calendar {
                         Image(nsImage: image).resizable().frame(width: 14, height: 14)
                     } else {
                         Image(systemName: subscription ? "calendar.badge.clock" : "key")
@@ -32,6 +31,8 @@ struct PlanName: View {
 
 struct BrandMark: View {
     let name: String
+    var size: CGFloat = 16
+    static let calendar = template("Subscription")
 
     fileprivate static func template(_ name: String) -> NSImage? {
         guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "Marks"),
@@ -51,13 +52,13 @@ struct BrandMark: View {
             if let mark = Self.marks[name] {
                 Image(nsImage: mark).resizable().scaledToFit()
             } else if name == "This Mac" {
-                Image(systemName: "desktopcomputer")
+                Image(systemName: "desktopcomputer").resizable().scaledToFit()
             } else {
                 Text(String(name.prefix(1)).uppercased()).font(.caption.bold())
                     .frame(width: 16, height: 16).background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
             }
         }
-        .frame(width: 16, height: 16)
+        .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 }

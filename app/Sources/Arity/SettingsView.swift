@@ -135,17 +135,18 @@ struct SettingsView: View {
     }
 
     private func providerDetail(_ account: Account, plan: AccountPlan) -> some View {
-        let models = store.coveredModels(for: plan)
+        let meters = store.meters(forPlan: plan.id)
+        let pools = account.id == "OpenAI" && !plan.oauth ? Set(meters.compactMap(\.dailyPool)) : []
+        let models = store.coveredModels(for: plan, excludingPools: pools)
         return VStack(alignment: .leading, spacing: 18) {
             if account.id == "OpenAI" {
-                OpenAIPlanDetail(plan: plan)
+                OpenAIPlanDetail(plan: plan, meters: meters)
             } else {
                 HStack(spacing: 9) {
                     BrandMark(name: account.id)
                     PlanName(title: plan.title, kind: plan.kind).font(.title3.weight(.semibold))
                 }
                 .frame(minHeight: 30)
-                let meters = store.meters(forPlan: plan.id)
                 if plan.ready && !meters.isEmpty {
                     MeterList(meters: meters, style: PlanStyle(plan.title))
                 } else if plan.ready && !plan.local {
@@ -160,16 +161,18 @@ struct SettingsView: View {
                     Button("Edit…") { editing = provider }
                 }
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Covered models").fontWeight(.medium)
-                if models.isEmpty {
-                    Text("No models listed").foregroundStyle(.secondary)
-                }
-                ForEach(models, id: \.modelId) { model in
-                    HStack(spacing: 9) {
-                        BrandMark(name: model.maker)
-                        Text(model.modelId).textSelection(.enabled)
+            if pools.isEmpty || !models.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(pools.isEmpty ? "Covered models" : "Other models").fontWeight(.medium)
+                    if models.isEmpty {
+                        Text("No models listed").foregroundStyle(.secondary)
+                    }
+                    ForEach(models, id: \.modelId) { model in
+                        HStack(spacing: 9) {
+                            BrandMark(name: model.maker)
+                            Text(model.modelId).textSelection(.enabled)
+                        }
                     }
                 }
             }
@@ -275,11 +278,10 @@ private struct UnreportedUsage: View {
 
 
 private struct OpenAIPlanDetail: View {
-    @Environment(AppStore.self) private var store
     let plan: AccountPlan
+    let meters: [UiMeter]
 
     var body: some View {
-        let meters = store.meters(forPlan: plan.id)
         VStack(alignment: .leading, spacing: 18) {
             let title = plan.openAITitle
             if let key = plan.keyName, !plan.oauth {
@@ -418,32 +420,37 @@ private struct AddPlanSheet: View {
                                 if ready { finish(account.id, plan.id) }
                             }
                     } else {
-                        ForEach(account.displayPlans.filter { $0.providers.contains(where: \.builtin) }) { choice in
-                            row {
-                                if choice.ready { finish(account.id, choice.id) }
-                                else { planID = choice.id }
-                            } label: {
-                                PlanName(title: choice.accessTitle, kind: choice.kind)
-                                Spacer()
-                                if choice.ready { Text("Manage").foregroundStyle(.secondary) }
+                        let choices = account.displayPlans.filter { $0.providers.contains(where: \.builtin) }
+                        LazyVGrid(columns: columns, spacing: 10) {
+                            ForEach(choices) { choice in
+                                SetupTile(title: choice.setupTitle(among: choices), manage: choice.ready) {
+                                    if choice.kind == .subscription, let image = BrandMark.calendar {
+                                        Image(nsImage: image).resizable().scaledToFit()
+                                    } else {
+                                        Image(systemName: choice.kind == .subscription ? "calendar.badge.clock" :
+                                                choice.local ? "desktopcomputer" : "key")
+                                            .resizable().scaledToFit()
+                                    }
+                                } action: {
+                                    if choice.ready { finish(account.id, choice.id) }
+                                    else { planID = choice.id }
+                                }
                             }
                         }
                     }
                 } else {
                     Text("Choose a provider").foregroundStyle(.secondary)
-                    ForEach(providers) { provider in
-                        row { providerID = provider.id } label: {
-                            BrandMark(name: provider.id)
-                            Text(provider.id)
-                            Spacer()
+                    LazyVGrid(columns: columns, spacing: 10) {
+                        ForEach(providers) { provider in
+                            SetupTile(title: provider.id) {
+                                BrandMark(name: provider.id, size: 22)
+                            } action: {
+                                providerID = provider.id
+                            }
                         }
                     }
-                    Divider()
-                    row { custom = true } label: {
-                        Image(systemName: "server.rack").frame(width: 16)
-                        Text("Custom endpoint…")
-                        Spacer()
-                    }
+                    Button("Custom endpoint…", systemImage: "server.rack") { custom = true }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
                 if let error = store.errorBanner {
                     Text(error).foregroundStyle(.red).font(.callout)
@@ -454,23 +461,37 @@ private struct AddPlanSheet: View {
         }
     }
 
-    private func row<Content: View>(action: @escaping () -> Void, @ViewBuilder label: () -> Content) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                label()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 2)
 
     private func finish(_ account: String, _ plan: String) {
         open(account, plan)
         dismiss()
+    }
+}
+
+private struct SetupTile<Icon: View>: View {
+    let title: String
+    var manage = false
+    @ViewBuilder let icon: () -> Icon
+    let action: () -> Void
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                icon().frame(width: 22, height: 22).accessibilityHidden(true)
+                Text(title).fontWeight(.medium)
+                if manage { Text("Manage").font(.caption).foregroundStyle(.secondary) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 78)
+            .background(.primary.opacity(hovered || focused ? 0.1 : 0.05), in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(manage ? "Manage \(title)" : title)
     }
 }
 
