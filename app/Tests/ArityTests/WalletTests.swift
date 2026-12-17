@@ -28,16 +28,17 @@ import Testing
     try client.upsertProvider(name: "work", url: "https://api.openai.com/v1", wire: "responses",
                               needsKey: true, keyName: "work", sessionHeader: nil, models: ["gpt-4.1"])
     store.providers = try client.listProviders()
-    let destinations = store.providerDestinations
-    #expect(!destinations.contains { $0.title == "OpenAI" })
+    let destinations = store.accounts
+    #expect(destinations.filter { $0.id == "OpenAI" }.count == 1)
     #expect(Set(destinations.map(\.id)).count == destinations.count)
-    guard case .openAI(let chat) = destinations.first(where: { $0.title == "ChatGPT" }),
-          case .openAI(let api) = destinations.first(where: { $0.title == "OpenAI API" }),
-          case .openAI(let work) = destinations.first(where: { $0.title == "OpenAI API · work" }),
-          case .account(let openCode) = destinations.first(where: { $0.title == "OpenCode" }) else {
-        Issue.record("Missing plan destinations")
-        return
-    }
+    let openAI = try #require(destinations.first { $0.id == "OpenAI" })
+    let openCode = try #require(destinations.first { $0.id == "OpenCode" })
+    #expect(openAI.plans(in: .chatGPT).map(\.openAITitle) == ["ChatGPT"])
+    #expect(openAI.plans(in: .api).count == 2)
+    #expect(Set(openAI.plans.map(\.id)).count == 3)
+    let chat = try #require(openAI.plans(in: .chatGPT).first)
+    let api = try #require(openAI.plans(in: .api).first { $0.openAITitle == "OpenAI API" })
+    let work = try #require(openAI.plans(in: .api).first { $0.openAITitle == "OpenAI API · work" })
     #expect(chat.oauth && !chat.ready && !chat.keyed)
     #expect(api.keyed && api.ready && !api.oauth && api.providers.count == 2)
     #expect(!work.ready && work.id != api.id)

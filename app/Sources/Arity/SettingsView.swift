@@ -8,25 +8,29 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var section = "Models"
     @State private var selection: String?
+    @State private var openAISection: OpenAISection?
     @State private var showAddProvider = false
     @State private var editing: UiProviderConfig?
 
-    private var selectedProvider: ProviderDestination? {
+    private var selectedProvider: Account? {
         guard section == "Providers", let selection else { return nil }
-        return store.providerDestinations.first { $0.id == selection }
+        return store.accounts.first { $0.id == selection }
     }
 
     var body: some View {
         let provider = selectedProvider
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                if case .openAI = provider {
-                    Button { selection = nil } label: {
-                        Label("Providers", systemImage: "chevron.left")
+                if provider?.id == "OpenAI" {
+                    let parent = openAISection == nil ? "Providers" : "OpenAI"
+                    Button {
+                        if openAISection == nil { selection = nil } else { openAISection = nil }
+                    } label: {
+                        Label(parent, systemImage: "chevron.left")
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Back to Providers")
-                } else if let title = section == "Providers" ? provider?.title : selection {
+                    .accessibilityLabel("Back to \(parent)")
+                } else if let title = section == "Providers" ? provider?.id : selection {
                     Button(section) { self.selection = nil }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
@@ -47,12 +51,19 @@ struct SettingsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         if section == "Providers" {
-                            switch provider {
-                            case .account(let account):
-                                providerDetail(account)
-                            case .openAI(let plan):
-                                OpenAIPlanDetail(plan: plan)
-                            case nil:
+                            if let provider, provider.id == "OpenAI" {
+                                if let openAISection {
+                                    VStack(alignment: .leading, spacing: 20) {
+                                        ForEach(provider.plans(in: openAISection)) { plan in
+                                            OpenAIPlanDetail(plan: plan)
+                                        }
+                                    }
+                                } else {
+                                    OpenAIHub(account: provider) { openAISection = $0 }
+                                }
+                            } else if let provider {
+                                providerDetail(provider)
+                            } else {
                                 ProviderList(select: { selection = $0 }, add: { showAddProvider = true })
                             }
                         } else if let selection, store.modelIDs.contains(selection) {
@@ -65,7 +76,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 40)
                     .padding(.vertical, 26)
                 }
-                .id([section, selection])
+                .id([section, selection, openAISection?.rawValue])
             }
             if let message = store.routeSaveError ?? store.errorBanner {
                 Text(message).font(.callout).foregroundStyle(.red).padding(8)
@@ -90,6 +101,7 @@ struct SettingsView: View {
                 Button {
                     section = title
                     selection = nil
+                    openAISection = nil
                 } label: {
                     Text(title)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -162,49 +174,26 @@ private struct ProviderList: View {
         }
         .frame(height: 30)
         .padding(.bottom, 8)
-        ForEach(store.providerDestinations) { destination in
-            Button { select(destination.id) } label: {
+        ForEach(store.accounts) { account in
+            Button { select(account.id) } label: {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 9) {
-                        switch destination {
-                        case .account(let account):
-                            BrandMark(name: account.id)
-                            Text(account.id).fontWeight(.semibold)
-                        case .openAI(let plan):
-                            BrandMark(name: "OpenAI")
-                            PlanName(title: destination.title, kind: plan.kind).fontWeight(.semibold)
-                        }
+                        BrandMark(name: account.id)
+                        Text(account.id).fontWeight(.semibold)
                         Spacer()
-                        if case .openAI(let plan) = destination {
-                            Text(plan.ready ? "Connected" : plan.oauth ? "Not signed in" : "Key needed")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
                         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     }
                     .frame(minHeight: 34)
-                    switch destination {
-                    case .account(let account):
-                        ForEach(account.plans) { plan in
-                            access(plan).padding(.leading, 25)
-                        }
-                    case .openAI(let plan):
-                        if plan.ready {
-                            let meters = store.meters(forPlan: plan.id)
-                            if plan.oauth && meters.isEmpty {
-                                UnreportedUsage(plan: plan).padding(.leading, 25)
-                            }
-                            ForEach(meters, id: \.id) { meter in
-                                MeterSummary(meter: meter, color: PlanStyle(plan.title).color)
-                                    .padding(.leading, 25).padding(.vertical, 5)
-                            }
-                        }
+                    let plans = account.id == "OpenAI" ? OpenAISection.allCases.flatMap { account.plans(in: $0) } : account.plans
+                    ForEach(plans) { plan in
+                        access(plan).padding(.leading, 25)
                     }
                 }
                 .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Show \(destination.title) settings")
+            .accessibilityHint("Show \(account.id) settings")
             Divider()
         }
     }
@@ -244,7 +233,7 @@ private extension AccountPlan {
     var accessTitle: String {
         if local { return "Local inference" }
         if oauth { return "ChatGPT" }
-        if title.hasPrefix("OpenAI API key") { return String(title.dropFirst("OpenAI ".count)) }
+        if title.hasPrefix("OpenAI API key") { return String(openAITitle.dropFirst("OpenAI ".count)) }
         if title.hasPrefix("OpenCode ") { return String(title.dropFirst("OpenCode ".count)) }
         return keyed ? "API key" : "Endpoint"
     }
@@ -261,6 +250,33 @@ private struct UnreportedUsage: View {
     }
 }
 
+private struct OpenAIHub: View {
+    let account: Account
+    let select: (OpenAISection) -> Void
+
+    var body: some View {
+        OpenAIHeading(title: account.id, kind: nil).padding(.bottom, 16)
+        ForEach(OpenAISection.allCases, id: \.self) { section in
+            let plans = account.plans(in: section)
+            if !plans.isEmpty {
+                Divider()
+                Button { select(section) } label: {
+                    HStack(spacing: 10) {
+                        PlanName(title: section.rawValue, kind: plans.first?.kind).fontWeight(.medium)
+                        Spacer()
+                        Text(plans.contains(where: \.ready) ? "Connected" : section == .api ? "Key needed" : "Not signed in")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
 private struct OpenAIPlanDetail: View {
     @Environment(AppStore.self) private var store
     let plan: AccountPlan
@@ -268,7 +284,7 @@ private struct OpenAIPlanDetail: View {
     var body: some View {
         let meters = store.meters(forPlan: plan.id)
         VStack(alignment: .leading, spacing: 18) {
-            let title = ProviderDestination.openAI(plan).title
+            let title = plan.openAITitle
             if let key = plan.providers.first(where: \.needsKey)?.keyName, !plan.oauth {
                 KeyField(keyName: key, label: "API key", disconnectOpenCode: false, apiTitle: title)
             } else {
@@ -276,8 +292,13 @@ private struct OpenAIPlanDetail: View {
             }
             if plan.oauth {
                 HStack {
-                    Text(store.codexAccount ?? "Not signed in").foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
+                    if let account = store.codexAccount {
+                        Label(account, systemImage: "person.crop.circle")
+                            .lineLimit(1).truncationMode(.middle)
+                            .accessibilityLabel("Signed in as \(account)")
+                    } else {
+                        Text("Not signed in").foregroundStyle(.secondary)
+                    }
                     Spacer()
                     if store.signingInCodex {
                         ProgressView().controlSize(.small)

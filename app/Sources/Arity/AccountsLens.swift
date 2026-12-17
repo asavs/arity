@@ -27,6 +27,10 @@ struct AccountPlan: Identifiable, Equatable {
         }
         return keyed ? .apiKey : nil
     }
+
+    var openAITitle: String {
+        oauth ? "ChatGPT" : title.replacingOccurrences(of: "OpenAI API key", with: "OpenAI API", options: .anchored)
+    }
 }
 
 struct Account: Identifiable, Equatable {
@@ -46,26 +50,16 @@ struct Account: Identifiable, Equatable {
     func keyLabel(_ key: String) -> String {
         return keyNames.count > 1 ? key : "API key"
     }
+
+    func plans(in section: OpenAISection) -> [AccountPlan] {
+        guard id == "OpenAI" else { return [] }
+        return plans.filter { $0.oauth == (section == .chatGPT) }
+    }
 }
 
-enum ProviderDestination: Identifiable {
-    case account(Account)
-    case openAI(AccountPlan)
-
-    var id: String {
-        switch self {
-        case .account(let account): "account:\(account.id)"
-        case .openAI(let plan): "plan:\(plan.id)"
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .account(let account): account.id
-        case .openAI(let plan):
-            plan.oauth ? "ChatGPT" : plan.title.replacingOccurrences(of: "OpenAI API key", with: "OpenAI API", options: .anchored)
-        }
-    }
+enum OpenAISection: String, CaseIterable {
+    case api = "API"
+    case chatGPT = "ChatGPT"
 }
 
 /// Where an account stands for one model: its place among enabled routes, opted out, or absent.
@@ -76,14 +70,6 @@ enum AccountRank: Equatable {
 }
 
 extension AppStore {
-    var providerDestinations: [ProviderDestination] {
-        accounts.flatMap { account -> [ProviderDestination] in
-            guard account.id == "OpenAI" else { return [.account(account)] }
-            let ordered = account.plans.filter(\.oauth) + account.plans.filter { !$0.oauth }
-            return ordered.map(ProviderDestination.openAI)
-        }
-    }
-
     func models(inPool pool: String, planId: String) -> [String] {
         let eligible = routeCatalog.compactMap { model in
             model.routes.contains { $0.planId == planId && $0.complimentaryPool == pool } ? model.modelId : nil
