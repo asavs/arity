@@ -19,6 +19,51 @@ import Testing
 }
 
 @MainActor
+@Test func configuredPlansDoNotFilterCatalogOrDuplicateWires() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    store.providers = try client.listProviders()
+    store.reloadRoutes()
+    let catalog = store.routeCatalog.map(\.modelId)
+    #expect(store.configuredAccounts.isEmpty)
+    #expect(store.accounts.count == 4)
+    try client.setKey(keyName: "openai", key: "fixture")
+    store.providers = try client.listProviders()
+    store.reloadRoutes()
+    let plans = store.configuredAccounts.flatMap(\.plans)
+    #expect(plans.map(\.accessTitle) == ["API"])
+    let api = try #require(plans.first)
+    #expect(api.providers.count == 2)
+    #expect(store.coveredModels(for: api).map(\.modelId).filter { $0 == "gpt-4.1" }.count == 1)
+    #expect(!store.coveredModels(for: api).contains { $0.modelId == "gpt-6.1-terra" })
+    #expect(store.routeCatalog.map(\.modelId) == catalog)
+}
+
+@MainActor
+@Test func missingCredentialsAndLostLocalProbeKeepRepairablePlansVisible() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    try client.upsertProvider(name: "work", url: "https://api.openai.com/v1", wire: "responses",
+                              needsKey: true, keyName: "work", sessionHeader: nil, models: ["gpt-4.1"])
+    store.providers = try client.listProviders()
+    let local = try #require(store.providers.firstIndex { $0.name == "mlx" })
+    store.providers[local].ready = true
+    store.providers[local].ready = false
+    store.rateLimits = [UiRateLimit(modelId: nil, provider: "codex", limitName: "weekly",
+                                    limitVal: 100, remaining: 20, resetSecs: nil, observedMs: 1)]
+    let plans = store.configuredAccounts.flatMap(\.plans)
+    #expect(plans.count == 3)
+    #expect(plans.allSatisfy { !$0.ready })
+    #expect(plans.contains { $0.local })
+    #expect(plans.contains { $0.oauth })
+    #expect(plans.contains { $0.keyName == "work" })
+}
+
+@MainActor
 @Test func providerDestinationsSeparateOpenAIPlansAndKeepSharedAccounts() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

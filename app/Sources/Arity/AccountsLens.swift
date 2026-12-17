@@ -3,6 +3,9 @@ import Foundation
 
 extension UiProviderConfig: Identifiable {
     public var id: String { name }
+    var builtin: Bool {
+        ["mlx", "openai", "openai-chat", "codex", "nous", "opencode", "opencode-go"].contains(name)
+    }
 }
 
 enum PlanKind {
@@ -31,6 +34,21 @@ struct AccountPlan: Identifiable, Equatable {
     var openAITitle: String {
         oauth ? "ChatGPT" : title.replacingOccurrences(of: "OpenAI API key", with: "OpenAI API", options: .anchored)
     }
+
+    var accessTitle: String {
+        if local { return "Local inference" }
+        if oauth { return "ChatGPT" }
+        if !providers.contains(where: \.builtin), let provider = providers.first,
+           Account.builtin.contains(provider.account) {
+            let label = title.hasPrefix("OpenCode ") ? String(title.dropFirst("OpenCode ".count)) : "API"
+            return "\(label) · \(provider.name)"
+        }
+        if title.hasPrefix("OpenAI API key") { return String(openAITitle.dropFirst("OpenAI ".count)) }
+        if title.hasPrefix("OpenCode ") { return String(title.dropFirst("OpenCode ".count)) }
+        return keyed ? "API key" : "Endpoint"
+    }
+
+    var keyName: String? { providers.first(where: \.needsKey)?.keyName }
 }
 
 struct Account: Identifiable, Equatable {
@@ -41,6 +59,9 @@ struct Account: Identifiable, Equatable {
 
     var connected: Bool { plans.contains(where: \.ready) }
     var custom: Bool { !Self.builtin.contains(id) }
+    var displayPlans: [AccountPlan] {
+        id == "OpenAI" ? OpenAISection.allCases.flatMap { plans(in: $0) } : plans
+    }
     /// Keys the account's plans share; OpenCode's Zen and Go plans use one key.
     var keyNames: [String] {
         var seen = Set<String>()
@@ -70,6 +91,27 @@ enum AccountRank: Equatable {
 }
 
 extension AppStore {
+    var configuredAccounts: [Account] {
+        let reported = Set(rateLimits.map(\.provider))
+        let configured = Set(allowanceSettings.filter { !$0.value.isEmpty }.map(\.account))
+        return accounts.compactMap { account in
+            let visible = account.displayPlans.filter { plan in
+                if plan.ready || account.custom || configured.contains(plan.id) || seenLocalPlans.contains(plan.id) {
+                    return true
+                }
+                return plan.providers.contains { provider in
+                    reported.contains(provider.name) || !provider.builtin
+                        || (provider.name == "mlx" && provider.url != "http://127.0.0.1:8080/v1")
+                }
+            }
+            return visible.isEmpty ? nil : Account(id: account.id, plans: visible)
+        }
+    }
+
+    func coveredModels(for plan: AccountPlan) -> [UiModelRoutes] {
+        routeCatalog.filter { model in model.routes.contains { $0.planId == plan.id } }
+    }
+
     func models(inPool pool: String, planId: String) -> [String] {
         let eligible = routeCatalog.compactMap { model in
             model.routes.contains { $0.planId == planId && $0.complimentaryPool == pool } ? model.modelId : nil

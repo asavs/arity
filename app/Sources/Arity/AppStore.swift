@@ -34,7 +34,10 @@ final class AppStore {
     var allowanceSettings: [AllowanceSetting] = []
     var poolDisplayOrders: [PoolDisplayOrder] = []
     var routeSaveError: String?
-    var providers: [UiProviderConfig] = []
+    private(set) var seenLocalPlans = Set<String>()
+    var providers: [UiProviderConfig] = [] {
+        didSet { seenLocalPlans.formUnion(providers.filter { $0.local && $0.ready }.map(\.planId)) }
+    }
     var rateLimits: [UiRateLimit] = []
     var codexAccount: String?
     var signingInCodex = false
