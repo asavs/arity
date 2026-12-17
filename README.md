@@ -152,8 +152,8 @@ Releases follow `0.MINOR.PATCH` SemVer (git tags omit a `v` prefix: `0.0.1`, `0.
   - Cache-warm sectioned system prompt (`cwd`, git branch/status, explicit `AGENTS.md` / `CLAUDE.md` toggle).
 - **`0.0.4` — Native Anthropic Messages & Google Gemini Codecs**
   - Native `Anthropic Messages` (`cache_control` prompt caching + `thinking`/`signature` blocks across tool turns) and native `Google Gemini` (`thoughtSignature` + streaming tool calls) inside `core/src/codec.rs`.
-- **`0.0.5` — SwiftUI Craft & Native Liquid Glass**
-  - macOS 26+ native Liquid Glass controls (`.glassEffect()`, `.buttonStyle(.glass)` on New Thread and floating Jump-to-Latest), `ScrollPosition` follow-until-scrolled-away, per-thread drafts, quiet borderless composer (`Return` = steer, `⌥Return` = after-turn), single-line human tool rows (click to inspect diff/fork), and text selection that crosses block boundaries in a message (render each message as one text view instead of one `Text` per block).
+- **`0.0.5` — SwiftUI Craft**
+  - `ScrollPosition` follow-until-scrolled-away with a floating Jump-to-Latest, per-thread drafts, quiet borderless composer (`Return` = steer, `⌥Return` = after-turn), single-line human tool rows (click to inspect diff/fork), and text selection that crosses block boundaries in a message (render each message as one text view instead of one `Text` per block).
   - If 0.0.4's long thinking replies make streaming feel slow, re-parse only the unfinished tail of a reply instead of the whole thing.
 - **`0.0.6` — Composable Loadouts & Presets**
   - First-class thread and preset configuration implementing `[Account/Plan ⇄ Harness ⇄ Model] → Effort → System Prompt → Tools → Skills → MCPs` across SQLite, CLI, and `Arity.app`.
@@ -173,6 +173,9 @@ Releases follow `0.MINOR.PATCH` SemVer (git tags omit a `v` prefix: `0.0.1`, `0.
 ### Phase 3 (`0.3.x` → `0.4.0`): Blind Router, Telemetry & Pairwise Fork Trials
 - Sealed `trials` linking `(model, harness, skills, mcp, persona)` and `(input_entry_id, item_rev_id, base_tree_sha)` to hard outcomes (gate pass-at-1, steer count, post-apply edit distance, `ttft`/`tps`, cost).
 - Quota-aware routing (`smart`, `fast`, `free`, `private`) that spends expiring subscription windows and free allowances first, plus paired A/B fork trials from identical `(entry_id, tree_sha)` checkpoints.
+
+### Closing Pass: Liquid Glass & macOS 26 Floor
+- Once macOS 15 bugs are ironed out, stop macOS 15 support, raise the floor to macOS 26, and add native Liquid Glass controls (`.glassEffect()`, `.buttonStyle(.glass)` on New Thread and floating Jump-to-Latest).
 
 ---
 
