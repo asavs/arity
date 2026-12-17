@@ -397,7 +397,7 @@ pub fn run_turn_once(data_dir: &Path, thread_id: &str, client: &ModelClient) -> 
             return Err(err.into());
         }
         if !observed_limits.is_empty() {
-            let _ = store.record_rate_limits(&observed_limits);
+            let _ = store.record_rate_limits(&resolved.model_id, &observed_limits);
         }
 
         match stream_res {

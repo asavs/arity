@@ -536,6 +536,29 @@ pub mod rate_limits {
             })
             .collect();
 
+        if provider == "codex" {
+            let header = |key: &str| headers.iter().find(|(name, _)| name == key).map(|(_, v)| *v);
+            let pool = header("x-codex-active-limit").unwrap_or("codex").replace('_', "-");
+            for window in ["primary", "secondary"] {
+                let prefix = format!("x-{pool}-{window}");
+                let Some(percent) = header(&format!("{prefix}-used-percent"))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|p| (0.0..=100.0).contains(p))
+                else { continue };
+                let reset_secs = header(&format!("{prefix}-reset-at"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|at| at.saturating_sub(observed_ms.max(0) as u64 / 1000));
+                out.push(RateLimitRecord {
+                    provider: provider.into(),
+                    limit_name: format!("plan:{pool}:{window}"),
+                    limit_val: 10_000,
+                    remaining: 10_000 - (percent * 100.0).round() as u64,
+                    reset_secs,
+                    observed_ms,
+                });
+            }
+        }
+
         out.sort_by(|a, b| a.limit_name.cmp(&b.limit_name));
         out.dedup_by(|a, b| a.limit_name == b.limit_name);
         out
@@ -612,6 +635,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn codex_plan_window_uses_active_pool_and_absolute_reset() {
+        let records = rate_limits::parse_headers("codex", [
+            ("x-codex-active-limit", "codex_special"),
+            ("x-codex-primary-used-percent", "99"),
+            ("x-codex-special-primary-used-percent", "12.5"),
+            ("x-codex-special-primary-reset-at", "1600"),
+        ].into_iter(), 1_000_000);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].limit_name, "plan:codex-special:primary");
+        assert_eq!((records[0].remaining, records[0].reset_secs), (8750, Some(600)));
     }
 
     #[test]

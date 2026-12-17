@@ -157,6 +157,7 @@ Releases follow `0.MINOR.PATCH` SemVer (git tags omit a `v` prefix: `0.0.1`, `0.
   - If 0.0.4's long thinking replies make streaming feel slow, re-parse only the unfinished tail of a reply instead of the whole thing.
 - **`0.0.6` — Composable Loadouts & Presets**
   - First-class thread and preset configuration implementing `[Account/Plan ⇄ Harness ⇄ Model] → Effort → System Prompt → Tools → Skills → MCPs` across SQLite, CLI, and `Arity.app`.
+  - More than one ChatGPT sign-in. Each Sign in with ChatGPT registration is its own client, bound to the workspace chosen at registration, and a thread or preset names which one it spends. Sign-out ends that session and keeps the client id so the same account can return. Forgetting a registration is a separate action. `0.0.2` keeps the single sign-in.
 - **`0.0.7` — External CLI Harness Bridges (`claude`, `codex`, `agy`, `pi`)**
   - Subprocess harness adapters on the Arity spine: `arity-worker` runs vendor CLIs inside the thread's detached git worktree with the assembled loadout, relays streaming turns, and stamps `tree_sha` snapshots onto `entries` so fork, diff, and apply work identically.
 - **`0.1.0` — Self-Hosting Milestone ("Arity Builds Arity")**

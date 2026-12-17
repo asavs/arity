@@ -161,49 +161,11 @@ struct ThreadView: View {
     }
 
     private var modelPickerMenu: some View {
-        let current = store.activeModelForSelectedThread
-        let grouped = Dictionary(grouping: store.models, by: \.provider)
-        let providerNames = grouped.keys.sorted()
-
-        return Menu {
-            ForEach(providerNames, id: \.self) { provider in
-                Section(provider) {
-                    ForEach(grouped[provider] ?? [], id: \.spec) { option in
-                        Button {
-                            store.setModelOverride(option.spec)
-                        } label: {
-                            HStack {
-                                Text(option.modelId)
-                                if option.spec == current {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button("Refresh Local Models") {
-                Task { await store.refreshLocalModels() }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(shortModelName(current))
-                    .font(.callout)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("Model Picker")
-        .help("Choose model for the next turn (\(current))")
+        ModelRoutePicker(selection: Binding(
+            get: { store.activeModelForSelectedThread },
+            set: { store.setModelOverride($0) }
+        ))
+        .controlSize(.small)
     }
 
     // MARK: - Banners

@@ -15,7 +15,9 @@ struct NewThreadSheet: View {
 
     private var effectiveModel: String {
         let custom = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return custom.isEmpty ? selectedModel : custom
+        if custom.isEmpty { return store.resolvedSpec(selectedModel) ?? "" }
+        if let route = store.models.first(where: { $0.spec == custom }), !store.isEnabled(route) { return "" }
+        return custom
     }
 
     var body: some View {
@@ -28,13 +30,9 @@ struct NewThreadSheet: View {
                     TextField("Auto (e.g. chat-1)", text: $threadName)
                         .accessibilityLabel("Thread Name")
 
-                    Picker("Model", selection: $selectedModel) {
-                        ForEach(store.models, id: \.spec) { option in
-                            Text("\(shortModelName(option.spec))\(option.ready ? "" : " (key needed)")")
-                                .tag(option.spec)
-                        }
+                    LabeledContent("Model") {
+                        ModelRoutePicker(selection: $selectedModel)
                     }
-                    .accessibilityLabel("New Thread Model")
 
                     TextField("Custom model spec (optional, e.g. provider:model)", text: $customModel)
                         .accessibilityLabel("Custom Model")
