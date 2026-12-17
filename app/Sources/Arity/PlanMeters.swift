@@ -4,6 +4,7 @@ import SwiftUI
 struct PlanName: View {
     let title: String
     let kind: PlanKind?
+    private static let calendar = BrandMark.template("Subscription")
 
     var body: some View {
         HStack(spacing: 6) {
@@ -11,12 +12,18 @@ struct PlanName: View {
             if let kind {
                 let subscription = kind == .subscription
                 let label = subscription ? "Subscription" : "API key"
-                Image(systemName: subscription ? "calendar" : "key")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .help(label)
-                    .accessibilityLabel(label)
-                    .accessibilityHidden(title.localizedCaseInsensitiveContains(label))
+                Group {
+                    if subscription, let image = Self.calendar {
+                        Image(nsImage: image).resizable().frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: subscription ? "calendar.badge.clock" : "key")
+                    }
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .help(label)
+                .accessibilityLabel(label)
+                .accessibilityHidden(title.localizedCaseInsensitiveContains(label))
             }
         }
         .accessibilityElement(children: .combine)
@@ -26,12 +33,16 @@ struct PlanName: View {
 struct BrandMark: View {
     let name: String
 
+    fileprivate static func template(_ name: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "Marks"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        image.isTemplate = true
+        return image
+    }
+
     private static let marks = Dictionary(uniqueKeysWithValues:
-        ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"].compactMap { name -> (String, NSImage)? in
-            guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "Marks"),
-                  let image = NSImage(contentsOf: url) else { return nil }
-            image.isTemplate = true
-            return (name, image)
+        ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"].compactMap { name in
+            template(name).map { (name, $0) }
         }
     )
 
@@ -82,13 +93,27 @@ extension UiMeter {
         return "\(remaining.formatted(format)) of \(limit.formatted(format))"
     }
 
-    var caption: String {
-        guard source == "arity" else { return label }
+    var dailyPool: String? {
+        guard source == "arity" else { return nil }
         switch id {
-        case "daily:small": return "Small models · daily free tokens"
-        case "daily:standard": return "Standard models · daily free tokens"
-        default: return label
+        case "daily:small": return "small"
+        case "daily:standard": return "standard"
+        default: return nil
         }
+    }
+
+    var caption: String {
+        guard let dailyPool else { return label }
+        return "\(dailyPool.capitalized) models · daily free tokens"
+    }
+
+    var usageHelp: String {
+        var text = source == "arity" ? "Local estimate · \(caption)" : caption
+        if let ms = resetsAtMs {
+            let reset = Date(timeIntervalSince1970: Double(ms) / 1000)
+            text += reset <= Date() ? " · Reset passed" : " · Resets \(reset.formatted(date: .abbreviated, time: .shortened))"
+        }
+        return text
     }
 }
 
@@ -110,6 +135,8 @@ struct MeterSummary: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(meter.caption)
         .accessibilityValue(meter.remainingText)
+        .accessibilityHint(meter.usageHelp)
+        .help(meter.usageHelp)
     }
 }
 
@@ -155,13 +182,10 @@ struct MeterList: View {
                 ForEach(meters, id: \.id) { meter in
                     VStack(alignment: .leading, spacing: 5) {
                         MeterSummary(meter: meter, color: style.color)
-                        if meter.source == "arity" {
-                            Text("Counted by Arity")
-                                .help("OpenAI decides which requests qualify.")
-                        } else if let observed = meter.observedMs {
+                        if let observed = meter.observedMs {
                             Text("Reported \(Date(timeIntervalSince1970: Double(observed) / 1000).formatted())")
                         }
-                        if let ms = meter.resetsAtMs {
+                        if meter.source != "arity", let ms = meter.resetsAtMs {
                             let reset = Date(timeIntervalSince1970: Double(ms) / 1000)
                             Text(reset <= clock.date ? "Reset passed" : "Resets \(reset.formatted(date: .abbreviated, time: .shortened))")
                         }

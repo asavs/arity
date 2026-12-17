@@ -17,7 +17,7 @@ use crate::runner::DEFAULT_SYSTEM_PROMPT;
 use crate::secrets;
 use crate::store::{LeaseRow, Store};
 use crate::types::{
-    AllowanceSetting, DailyModelUsage, DeliveryMode, Entry, EntryKind, ProviderConfig, RoutePreference, StoreError, ThreadRow, ThreadStatus, WireCodec,
+    AllowanceSetting, DailyModelUsage, DeliveryMode, Entry, EntryKind, PoolDisplayOrder, ProviderConfig, RoutePreference, StoreError, ThreadRow, ThreadStatus, WireCodec,
     now_ms,
 };
 use crate::workspace;
@@ -744,6 +744,14 @@ impl ArityClient {
         Ok(Store::open(&self.data_dir)?.list_allowances()?)
     }
 
+    pub fn pool_display_orders(&self) -> Result<Vec<PoolDisplayOrder>, FfiError> {
+        Ok(Store::open(&self.data_dir)?.pool_display_orders()?)
+    }
+
+    pub fn set_pool_display_order(&self, order: PoolDisplayOrder, request_id: String) -> Result<(), FfiError> {
+        Ok(Store::open(&self.data_dir)?.set_pool_display_order(order, &request_id)?)
+    }
+
     pub fn set_allowance(&self, setting: AllowanceSetting, request_id: String) -> Result<(), FfiError> {
         Ok(Store::open(&self.data_dir)?.set_allowance(setting, &request_id)?)
     }
@@ -1141,7 +1149,7 @@ fn build_transcript_items(
             | EntryKind::ThreadStop
             | EntryKind::WorkspaceApplied
             | EntryKind::TurnClaimed
-            | EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured | EntryKind::TurnFinished => {}
+            | EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured | EntryKind::PoolDisplayOrdered | EntryKind::TurnFinished => {}
         }
     }
 

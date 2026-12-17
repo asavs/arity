@@ -49,6 +49,38 @@ import Testing
 }
 
 @MainActor
+@Test func poolDisplayOrderSurvivesRelaunchWithoutChangingRoutesOrEligibility() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    store.providers = try client.listProviders()
+    let api = try #require(store.providers.first { $0.name == "openai" })
+    let plan = api.planId
+    store.setAllowance(planId: plan, scope: "daily-tier", value: "lower")
+    let small = store.models(inPool: "small", planId: plan)
+    let standard = store.models(inPool: "standard", planId: plan)
+    #expect(small == ["o4-mini", "gpt-4.1-mini"])
+    #expect(standard == ["gpt-4.1"])
+    let routes = store.routeCatalog
+    let reordered = Array(small.reversed())
+    store.savePoolOrder(reordered, pool: "small", planId: plan)
+    store.savePoolOrder(standard, pool: "small", planId: plan)
+    #expect(try client.replayCheck().ok)
+    let reopened = AppStore(dataDirectory: home.path)
+    #expect(reopened.routeCatalog == routes)
+    #expect(reopened.models(inPool: "small", planId: plan) == reordered)
+    #expect(reopened.models(inPool: "standard", planId: plan) == standard)
+    #expect(try client.routePreferences().isEmpty)
+    try client.upsertProvider(name: "pool-extra", url: api.url, wire: api.wire, needsKey: true,
+                              keyName: api.keyName, sessionHeader: nil, models: ["gpt-5-mini", "gpt-4.1-mini"])
+    reopened.reloadRoutes()
+    #expect(reopened.models(inPool: "small", planId: plan) == reordered + ["gpt-5-mini"])
+    reopened.routeCatalog.removeAll { $0.modelId == "o4-mini" }
+    #expect(reopened.models(inPool: "small", planId: plan) == ["gpt-4.1-mini", "gpt-5-mini"])
+}
+
+@MainActor
 @Test func walletIdentifiesDailyPoolsAndSharedCredentials() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
@@ -65,7 +97,7 @@ import Testing
     #expect(standard.limit == 250_000 && standard.caption == "Standard models · daily free tokens")
     let openCode = try #require(store.accounts.first { $0.id == "OpenCode" })
     #expect(openCode.keyNames == ["opencode"])
-    #expect(openCode.keyLabel("opencode") == "Shared API key for Zen and Go")
+    #expect(openCode.keyLabel("opencode") == "API key")
     #expect(openAI.keyLabel("openai") == "API key")
 }
 

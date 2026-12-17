@@ -32,6 +32,7 @@ final class AppStore {
     var routeCatalog: [UiModelRoutes] = []
     var routePreferences: [String: [RoutePreference]] = [:]
     var allowanceSettings: [AllowanceSetting] = []
+    var poolDisplayOrders: [PoolDisplayOrder] = []
     var routeSaveError: String?
     var providers: [UiProviderConfig] = []
     var rateLimits: [UiRateLimit] = []
@@ -133,6 +134,7 @@ final class AppStore {
             routePreferences = Dictionary(grouping: saved, by: \.modelId)
         }
         if let settings = try? client.allowanceSettings() { allowanceSettings = settings }
+        if let orders = try? client.poolDisplayOrders() { poolDisplayOrders = orders }
     }
 
     func routes(for model: String) -> [UiPlanRoute] {

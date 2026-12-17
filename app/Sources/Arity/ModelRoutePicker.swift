@@ -48,9 +48,7 @@ struct RouteOrderList: View {
     let model: String
     @State private var dragOrder: [UiPlanRoute]?
     @GestureState private var dragging: String?
-    @FocusState private var focusedHandle: String?
     @State private var hoveredRow: String?
-    @Environment(\.colorSchemeContrast) private var contrast
     @State private var bounds: [String: CGRect] = [:]
     @State private var details: String?
 
@@ -165,9 +163,53 @@ struct RouteOrderList: View {
     }
 
     private func handle(_ route: UiPlanRoute, in group: [UiPlanRoute], title: String) -> some View {
-        let enabled = route.enabled
-        let active = hoveredRow == route.id || focusedHandle == route.id || dragging == route.id
-        return VStack(spacing: 2) {
+        let items = group.map(\.id)
+        return ReorderGrip(title: title, items: items, item: route.id,
+                           active: hoveredRow == route.id || dragging == route.id,
+                           hint: "Drag or use ↑/↓ to reorder \(title)") { target in
+            guard let entry = store.routeCatalog.first(where: { $0.modelId == model }),
+                  let ordered = entry.moving(route.id, to: target) else { return }
+            store.saveRoutes(ordered)
+        }
+        .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .updating($dragging) { _, state, _ in state = route.id }
+            .onChanged { drag in
+                var ordered = dragOrder ?? routes
+                let current = ordered.filter { $0.enabled == route.enabled }.map(\.id)
+                guard let target = reorderTarget(route.id, in: current, bounds: bounds, y: drag.location.y),
+                      let from = ordered.firstIndex(where: { $0.id == route.id }),
+                      let to = ordered.firstIndex(where: { $0.id == target }) else { return }
+                ordered.insert(ordered.remove(at: from), at: to)
+                dragOrder = ordered
+            }
+            .onEnded { _ in
+                if let dragOrder, dragOrder.map(\.id) != routes.map(\.id) { store.saveRoutes(dragOrder) }
+                dragOrder = nil
+            })
+    }
+}
+
+func reorderTarget(_ item: String, in items: [String], bounds: [String: CGRect], y: CGFloat) -> String? {
+    guard let from = items.firstIndex(of: item) else { return nil }
+    for (index, id) in items.enumerated() {
+        guard let frame = bounds[id], frame.minY...frame.maxY ~= y else { continue }
+        if index < from && y <= frame.midY || index > from && y >= frame.midY { return id }
+    }
+    return nil
+}
+
+struct ReorderGrip: View {
+    let title: String
+    let items: [String]
+    let item: String
+    let active: Bool
+    let hint: String
+    let move: (String) -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(spacing: 2) {
             ForEach(0..<3) { _ in
                 HStack(spacing: 2) {
                     ForEach(0..<2) { _ in Circle().frame(width: 3, height: 3) }
@@ -175,53 +217,26 @@ struct RouteOrderList: View {
             }
         }
         .foregroundStyle(.secondary)
-        .opacity(active || contrast == .increased ? 1 : 0.32)
+        .opacity(active || focused || contrast == .increased ? 1 : 0.32)
         .frame(width: 24, height: 32)
         .contentShape(Rectangle())
         .focusable()
-        .focused($focusedHandle, equals: route.id)
-        .onKeyPress(.upArrow) { step(route, in: group, by: -1); return .handled }
-        .onKeyPress(.downArrow) { step(route, in: group, by: 1); return .handled }
-        .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
-            .updating($dragging) { _, state, _ in state = route.id }
-            .onChanged { drag in
-                var ordered = dragOrder ?? routes
-                guard let from = ordered.firstIndex(of: route),
-                      let to = ordered.indices.first(where: { i in
-                          guard ordered[i].enabled == enabled,
-                                let frame = bounds[ordered[i].id],
-                                frame.minY...frame.maxY ~= drag.location.y else { return false }
-                          return i < from && drag.location.y <= frame.midY ||
-                                 i > from && drag.location.y >= frame.midY
-                      }) else { return }
-                ordered.insert(ordered.remove(at: from), at: to)
-                dragOrder = ordered
-            }
-            .onEnded { _ in
-                if let dragOrder, dragOrder != routes { store.saveRoutes(dragOrder) }
-                dragOrder = nil
-            })
+        .focused($focused)
+        .onKeyPress(.upArrow) { step(-1); return .handled }
+        .onKeyPress(.downArrow) { step(1); return .handled }
         .accessibilityLabel("Reorder \(title)")
-        .help("Drag or use ↑/↓ to reorder \(title)")
+        .accessibilityHint(hint)
+        .help(hint)
         .contextMenu {
-            ForEach([-1, 1], id: \.self) { offset in
-                Button(offset < 0 ? "Move Up" : "Move Down") {
-                    step(route, in: group, by: offset)
-                }
-                .disabled(offset < 0 ? route == group.first : route == group.last)
-            }
+            Button("Move Up") { step(-1) }.disabled(items.first == item)
+            Button("Move Down") { step(1) }.disabled(items.last == item)
         }
-        .accessibilityAdjustableAction { direction in
-            step(route, in: group, by: direction == .increment ? -1 : 1)
-        }
+        .accessibilityAdjustableAction { step($0 == .increment ? -1 : 1) }
     }
 
-    private func step(_ route: UiPlanRoute, in group: [UiPlanRoute], by offset: Int) {
-        guard let index = group.firstIndex(of: route), group.indices.contains(index + offset),
-              let from = routes.firstIndex(of: route), let to = routes.firstIndex(of: group[index + offset]) else { return }
-        var ordered = routes
-        ordered.insert(ordered.remove(at: from), at: to)
-        store.saveRoutes(ordered)
+    private func step(_ offset: Int) {
+        guard let index = items.firstIndex(of: item), items.indices.contains(index + offset) else { return }
+        move(items[index + offset])
     }
 }
 

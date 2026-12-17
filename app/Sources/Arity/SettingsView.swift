@@ -217,9 +217,12 @@ private struct PlanRow: View {
     let plan: AccountPlan
 
     var body: some View {
+        let meters = store.meters(forPlan: plan.id)
         VStack(alignment: .leading, spacing: 6) {
             if plan.oauth {
                 chatGPT
+            } else if account.id == "OpenAI" {
+                DailyAllowances(plan: plan, meters: meters)
             } else if plan.local {
                 local
             } else {
@@ -230,10 +233,6 @@ private struct PlanRow: View {
                             .lineLimit(1).truncationMode(.middle)
                     } else {
                         PlanName(title: plan.accessTitle, kind: plan.kind).fontWeight(.medium)
-                        if account.id == "OpenCode" {
-                            Text(plan.kind == .subscription ? "Subscription" : "API credits")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
                     }
                     Spacer()
                     if !plan.ready {
@@ -241,25 +240,12 @@ private struct PlanRow: View {
                     }
                 }
             }
-            let meters = store.meters(forPlan: plan.id)
-            if !meters.isEmpty {
-                MeterList(meters: meters, style: PlanStyle(plan.title))
-            } else if plan.ready && !plan.local {
+            let other = meters.filter { account.id != "OpenAI" || plan.oauth || $0.dailyPool == nil }
+            if !other.isEmpty {
+                MeterList(meters: other, style: PlanStyle(plan.title))
+            } else if plan.ready && !plan.local && (account.id != "OpenAI" || plan.oauth) {
                 RemainingBar(meter: nil, color: PlanStyle(plan.title).color)
                 Text("Usage not reported").font(.callout).foregroundStyle(.secondary)
-            }
-            if account.id == "OpenAI" && !plan.oauth {
-                Picker("Daily free tokens", selection: Binding(
-                    get: { store.allowanceValue(planId: plan.id, scope: "daily-tier") },
-                    set: { store.setAllowance(planId: plan.id, scope: "daily-tier", value: $0) }
-                )) {
-                    Text("Unknown").tag("")
-                    Text("Paid only").tag("paid")
-                    Text("Lower · tiers 1–2").tag("lower")
-                    Text("Higher · tiers 3–5").tag("higher")
-                }
-                .controlSize(.small)
-                .help("The complimentary daily token tier this key's project is enrolled in. Arity only tracks usage against it.")
             }
         }
     }
@@ -299,6 +285,127 @@ private struct PlanRow: View {
 
     private func status(_ text: String, ready: Bool) -> some View {
         Text(text).font(.caption).foregroundStyle(ready ? Color.green : Color.secondary)
+    }
+}
+
+private struct DailyAllowances: View {
+    @Environment(AppStore.self) private var store
+    let plan: AccountPlan
+    let meters: [UiMeter]
+    @State private var editingTier = false
+
+    var body: some View {
+        let tier = store.allowanceValue(planId: plan.id, scope: "daily-tier")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Daily free tokens").fontWeight(.medium)
+                if plan.title != "OpenAI API key" {
+                    Text(plan.accessTitle).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if tier.isEmpty || tier == "paid" {
+                    Text(tier.isEmpty ? "Not configured" : "Paid only").foregroundStyle(.secondary)
+                }
+                Button { editingTier = true } label: {
+                    Image(systemName: "slider.horizontal.3").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Allowance settings")
+                .help("Allowance settings")
+                .popover(isPresented: $editingTier) {
+                    Picker("Daily token allowance", selection: Binding(
+                        get: { store.allowanceValue(planId: plan.id, scope: "daily-tier") },
+                        set: { store.setAllowance(planId: plan.id, scope: "daily-tier", value: $0) }
+                    )) {
+                        Text("Unknown").tag("")
+                        Text("Paid only").tag("paid")
+                        Text("Tiers 1–2").tag("lower")
+                        Text("Tiers 3–5").tag("higher")
+                    }
+                    .pickerStyle(.radioGroup)
+                    .padding(16)
+                }
+            }
+            ForEach(meters, id: \.id) { meter in
+                if let pool = meter.dailyPool {
+                    PoolDisclosure(planId: plan.id, pool: pool, meter: meter, color: PlanStyle(plan.title).color)
+                }
+            }
+        }
+    }
+}
+
+private struct PoolDisclosure: View {
+    @Environment(AppStore.self) private var store
+    let planId: String
+    let pool: String
+    let meter: UiMeter
+    let color: Color
+    @State private var expanded = false
+    @State private var bounds: [String: CGRect] = [:]
+    @State private var hovered: String?
+    @GestureState private var dragging: String?
+    @State private var preview: [String]?
+
+    var body: some View {
+        let models = preview ?? store.models(inPool: pool, planId: planId)
+        DisclosureGroup(isExpanded: $expanded) {
+            ForEach(models, id: \.self) { model in
+                HStack(spacing: 8) {
+                    if models.count > 1 {
+                        ReorderGrip(title: model, items: models, item: model,
+                                    active: hovered == model || dragging == model,
+                                    hint: "Drag or use ↑/↓ to reorder this list only. Does not change usage or routing.") { target in
+                            store.savePoolOrder(moving(model, to: target), pool: pool, planId: planId)
+                        }
+                        .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                            .updating($dragging) { _, state, _ in state = model }
+                            .onChanged { drag in
+                                guard let target = reorderTarget(model, in: models, bounds: bounds, y: drag.location.y) else { return }
+                                preview = moving(model, to: target)
+                            }
+                            .onEnded { _ in
+                                if let preview { store.savePoolOrder(preview, pool: pool, planId: planId) }
+                                preview = nil
+                            })
+                    } else {
+                        Color.clear.frame(width: 24, height: 1)
+                    }
+                    BrandMark(name: "OpenAI")
+                    Text(model)
+                    Spacer()
+                }
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+                .background(dragging == model ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .onHover { inside in
+                    if inside { hovered = model } else if hovered == model { hovered = nil }
+                }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bounds[model] = $0 }
+            }
+        } label: {
+            HStack(spacing: 0) {
+                Text("\(pool.capitalized) models")
+                    .frame(width: 143, alignment: .leading)
+                RemainingBar(meter: meter, color: color)
+                Text("\(meter.remainingText) left").monospacedDigit().frame(width: 150, alignment: .trailing)
+            }
+            .font(.callout)
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+            .help(meter.usageHelp)
+            .accessibilityHint(meter.usageHelp)
+        }
+        .onChange(of: dragging) { _, item in
+            if item == nil { preview = nil }
+        }
+    }
+
+    private func moving(_ model: String, to target: String) -> [String] {
+        var models = preview ?? store.models(inPool: pool, planId: planId)
+        guard let from = models.firstIndex(of: model), let to = models.firstIndex(of: target) else { return models }
+        models.insert(models.remove(at: from), at: to)
+        return models
     }
 }
 

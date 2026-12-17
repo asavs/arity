@@ -45,12 +45,6 @@ struct Account: Identifiable, Equatable {
     }
 
     func keyLabel(_ key: String) -> String {
-        let sharing = plans.filter { plan in
-            plan.providers.contains { $0.needsKey && $0.keyName == key }
-        }
-        if id == "OpenCode", Set(sharing.map(\.title)) == ["OpenCode Zen", "OpenCode Go"] {
-            return "Shared API key for Zen and Go"
-        }
         return keyNames.count > 1 ? key : "API key"
     }
 }
@@ -63,6 +57,29 @@ enum AccountRank: Equatable {
 }
 
 extension AppStore {
+    func models(inPool pool: String, planId: String) -> [String] {
+        let eligible = routeCatalog.compactMap { model in
+            model.routes.contains { $0.planId == planId && $0.complimentaryPool == pool } ? model.modelId : nil
+        }
+        guard let order = poolDisplayOrders.first(where: { $0.planId == planId && $0.pool == pool }) else {
+            return eligible
+        }
+        let available = Set(eligible)
+        let saved = Set(order.models)
+        return order.models.filter(available.contains) + eligible.filter { !saved.contains($0) }
+    }
+
+    func savePoolOrder(_ models: [String], pool: String, planId: String) {
+        let current = self.models(inPool: pool, planId: planId)
+        guard let client, current != models, current.count == models.count, Set(current) == Set(models) else { return }
+        let order = PoolDisplayOrder(planId: planId, pool: pool, models: models)
+        do {
+            try client.setPoolDisplayOrder(order: order, requestId: UUID().uuidString)
+            poolDisplayOrders = try client.poolDisplayOrders()
+            routeSaveError = nil
+        } catch { routeSaveError = error.localizedDescription }
+    }
+
     func planKind(for route: UiPlanRoute) -> PlanKind? {
         accounts.first { $0.id == route.account }?.plans.first { $0.id == route.planId }?.kind
     }
