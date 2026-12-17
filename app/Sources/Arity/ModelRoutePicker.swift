@@ -3,7 +3,10 @@ import SwiftUI
 
 extension UiPlanRoute: Identifiable {
     public var id: String { preferenceKey }
-    var displayTitle: String { account == title ? Account.displayName(for: account) : title }
+    var displayTitle: String {
+        guard title == account || title.hasPrefix("\(account) · ") else { return title }
+        return Account.displayName(for: account) + title.dropFirst(account.count)
+    }
     var selected: UiModelOption { endpoints.first { $0.spec == spec } ?? endpoints[0] }
 }
 

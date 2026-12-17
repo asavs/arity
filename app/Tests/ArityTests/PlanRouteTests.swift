@@ -63,6 +63,29 @@ import Testing
 }
 
 @MainActor
+@Test func localRouteTitlesKeepDistinctWireSuffixes() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    let wires = ["mlx-community/Qwen3.5-4B-MLX-4bit", "qwen3.5-4b"]
+    for name in ["mlx", "studio"] {
+        try client.upsertProvider(name: name, url: "http://localhost:8080/v1", wire: "chat_completions",
+                                  needsKey: false, keyName: name, sessionHeader: nil, models: wires)
+    }
+    store.reloadRoutes()
+    let routes = store.routes(for: "qwen3.5-4b")
+    #expect(Set(routes.map(\.id)).count == 4)
+    for wire in wires {
+        let local = try #require(routes.first { $0.spec == "mlx:\(wire)" })
+        #expect(local.account == "This Mac")
+        #expect(local.displayTitle == "Local server · \(wire)")
+        let custom = try #require(routes.first { $0.spec == "studio:\(wire)" })
+        #expect(custom.displayTitle == "studio · \(wire)")
+    }
+}
+
+@MainActor
 @Test func namedLoopbackServerKeepsItsIdentity() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
