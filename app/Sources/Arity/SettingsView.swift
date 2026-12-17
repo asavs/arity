@@ -2,196 +2,218 @@ import AppKit
 import ArityCore
 import SwiftUI
 
-/// Settings as a linked lens: accounts on the left, models on the right. Picking an account
-/// filters the models; picking a model ranks the accounts that serve it without moving them.
 struct SettingsView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-
-    @State private var selectedAccount: String?
-    @State private var selectedModel: String?
-    @State private var query = ""
+    @Environment(\.colorScheme) private var scheme
+    @State private var section = "Models"
+    @State private var selection: String?
     @State private var showAddProvider = false
     @State private var editing: UiProviderConfig?
 
+    private var preferredHeight: CGFloat {
+        if section == "Providers" { return selection == nil ? 580 : 440 }
+        return selection == nil ? 758 : 440
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                AccountsColumn(selectedAccount: $selectedAccount, selectedModel: selectedModel) { editing = $0 }
-                    .frame(width: 310)
-                Divider()
-                ModelsColumn(selectedAccount: $selectedAccount, selectedModel: $selectedModel, query: $query)
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 12) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Done")
+                Button(section) { selection = nil }.buttonStyle(.plain)
+                    .foregroundStyle(selection == nil ? .primary : .secondary)
+                if let selection {
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    Text(selection).fontWeight(.medium).lineLimit(1)
+                }
+                Spacer()
             }
+            .padding(.horizontal, 20)
+            .frame(height: 52)
             Divider()
-            footer
+            HStack(spacing: 0) {
+                sidebar
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if section == "Providers" {
+                            if let account = store.accounts.first(where: { $0.id == selection }) {
+                                providerDetail(account)
+                            } else {
+                                ProviderList(select: { selection = $0 }, add: { showAddProvider = true })
+                            }
+                        } else if let selection, store.modelIDs.contains(selection) {
+                            ModelDetail(model: selection)
+                        } else {
+                            ModelCatalog { selection = $0 }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 40)
+                    .padding(.vertical, 26)
+                }
+                .id([section, selection])
+            }
+            if let message = store.routeSaveError ?? store.errorBanner {
+                Text(message).font(.callout).foregroundStyle(.red).padding(8)
+            }
         }
-        .frame(minWidth: 760, idealWidth: 820, minHeight: 500, idealHeight: 560)
+        .frame(width: min(1040, (NSScreen.main?.visibleFrame.width ?? 1120) - 80),
+               height: min(preferredHeight, (NSScreen.main?.visibleFrame.height ?? 858) - 100))
+        .background(scheme == .dark ? Color(red: 0.114, green: 0.114, blue: 0.122) : Color(nsColor: .windowBackgroundColor))
         .task {
             while !Task.isCancelled {
                 await store.refreshRateLimits()
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
             }
         }
-        .sheet(isPresented: $showAddProvider) {
-            UpsertProviderSheet(existing: nil).environment(store)
-        }
-        .sheet(item: $editing) { provider in
-            UpsertProviderSheet(existing: provider).environment(store)
-        }
+        .sheet(isPresented: $showAddProvider) { UpsertProviderSheet(existing: nil).environment(store) }
+        .sheet(item: $editing) { UpsertProviderSheet(existing: $0).environment(store) }
     }
 
-    private var footer: some View {
-        HStack(spacing: 10) {
-            Button("Custom Endpoint…", systemImage: "plus") { showAddProvider = true }
-                .accessibilityLabel("Add Custom Endpoint")
-            Button("Verify Replay", systemImage: "checkmark.shield") {
-                Task { await store.runReplayCheck() }
-            }
-            .accessibilityIdentifier("verify-replay-button")
-            if let replay = store.replayCheckResult {
-                Label(replay.ok ? "Replay verified · \(replay.threads) threads" : "Replay mismatch",
-                      systemImage: replay.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(replay.ok ? Color.secondary : Color.red)
-            }
-            Spacer()
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: store.dataDirPath)])
-            } label: {
-                Image(systemName: "folder")
-            }
-            .buttonStyle(.borderless)
-            .help("Data directory: \(store.dataDirPath) (click to reveal in Finder)")
-            .accessibilityLabel("Reveal Data Directory")
-            Button("Done") { dismiss() }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-        }
-        .controlSize(.regular)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-}
-
-// MARK: - Accounts
-
-private struct AccountsColumn: View {
-    @Environment(AppStore.self) private var store
-    @Binding var selectedAccount: String?
-    let selectedModel: String?
-    let onEdit: (UiProviderConfig) -> Void
-
-    var body: some View {
-        let accounts = store.accounts
-        let connected = accounts.filter(\.connected)
-        let available = accounts.filter { !$0.connected }
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                if !connected.isEmpty {
-                    header("Accounts")
-                    ForEach(connected) { card($0) }
-                }
-                if !available.isEmpty {
-                    header(connected.isEmpty ? "Connect an account" : "Available")
-                    ForEach(available) { card($0) }
-                }
-            }
-            .padding(12)
-        }
-        .background(.background.secondary)
-    }
-
-    private func header(_ title: String) -> some View {
-        Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
-            .padding(.top, 4)
-    }
-
-    private func card(_ account: Account) -> some View {
-        let rank = selectedModel.map { store.rank(of: account.id, for: $0) }
-        return AccountCard(
-            account: account,
-            selected: selectedAccount == account.id,
-            rank: rank,
-            onSelect: { selectedAccount = selectedAccount == account.id ? nil : account.id },
-            onEdit: onEdit
-        )
-        .opacity(rank == .absent ? 0.45 : 1)
-        .animation(.easeOut(duration: 0.15), value: rank)
-    }
-}
-
-private struct AccountCard: View {
-    @Environment(AppStore.self) private var store
-    let account: Account
-    let selected: Bool
-    let rank: AccountRank?
-    let onSelect: () -> Void
-    let onEdit: (UiProviderConfig) -> Void
-    @State private var expanded = false
-
-    /// Connected accounts and keyless local servers show their plans; others wait for Connect.
-    private var open: Bool { account.connected || expanded || account.plans.allSatisfy { $0.local && !$0.keyed } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button(action: onSelect) {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(account.connected ? Color.green : Color.secondary.opacity(0.35))
-                            .frame(width: 8, height: 8)
-                        Text(account.id).font(.headline)
-                        Spacer()
-                    }
-                    .contentShape(Rectangle())
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(["Models", "Providers"], id: \.self) { title in
+                Button {
+                    section = title
+                    selection = nil
+                } label: {
+                    Text(title)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(.primary.opacity(section == title ? 0.11 : 0), in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(account.id) account")
-                .accessibilityHint(selected ? "Shows all models" : "Shows only models this account serves")
-                pill
-                if !open {
-                    Button("Connect") { expanded = true }
-                        .controlSize(.small)
-                } else if account.custom, let provider = account.plans.first?.providers.first {
-                    Button("Edit…") { onEdit(provider) }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
+                .accessibilityAddTraits(section == title ? .isSelected : [])
+            }
+            Spacer()
+            if let replay = store.replayCheckResult {
+                Text(replay.ok ? "Replay verified · \(replay.threads) threads" : "Replay mismatch").font(.caption)
+            }
+            Menu("Diagnostics") {
+                Button("Verify Replay", systemImage: "checkmark.shield") {
+                    Task { await store.runReplayCheck() }
+                }
+                .accessibilityIdentifier("verify-replay-button")
+                Button("Reveal Data Directory", systemImage: "folder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: store.dataDirPath)])
                 }
             }
-
-            if open {
-                ForEach(account.plans) { plan in
-                    PlanRow(account: account, plan: plan)
-                }
-                ForEach(account.keyNames, id: \.self) { keyName in
-                    KeyField(keyName: keyName, label: account.keyNames.count > 1 ? keyName : "API key")
-                }
-            }
+            .menuStyle(.borderlessButton)
+            .padding(.horizontal, 10)
         }
-        .padding(12)
-        .background(.background, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(selected ? Color.accentColor : Color.secondary.opacity(0.15), lineWidth: selected ? 2 : 1)
-        )
+        .padding(.horizontal, 8)
+        .padding(.vertical, 14)
+        .frame(width: 190)
+        .background(scheme == .dark ? Color(red: 0.137, green: 0.137, blue: 0.145) : Color(nsColor: .controlBackgroundColor))
     }
 
-    @ViewBuilder private var pill: some View {
-        switch rank {
-        case .rank(let n):
-            Text("#\(n)").font(.caption.weight(.bold).monospacedDigit())
-                .padding(.horizontal, 7).padding(.vertical, 2)
-                .background(n == 1 ? Color.accentColor : Color.secondary.opacity(0.25), in: Capsule())
-                .foregroundStyle(n == 1 ? Color.white : Color.primary)
-        case .off:
-            Text("Off").font(.caption.weight(.semibold))
-                .padding(.horizontal, 7).padding(.vertical, 2)
-                .background(Color.secondary.opacity(0.15), in: Capsule())
-                .foregroundStyle(.secondary)
-        case .absent, nil:
-            EmptyView()
+    private func providerDetail(_ account: Account) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 9) {
+                BrandMark(name: account.id)
+                Text(account.id).font(.title3.weight(.semibold))
+                Spacer()
+                Circle().fill(account.connected ? Color.green : .secondary).frame(width: 7, height: 7)
+                Text(account.connected ? "Connected" : "Not connected").foregroundStyle(.secondary)
+                if account.custom, let provider = account.plans.first?.providers.first {
+                    Button("Edit…") { editing = provider }
+                }
+            }
+            .frame(minHeight: 30)
+            ForEach(account.plans) { plan in
+                PlanRow(account: account, plan: plan)
+                Divider()
+            }
+            ForEach(account.keyNames, id: \.self) { keyName in
+                KeyField(keyName: keyName, label: account.keyNames.count > 1 ? keyName : "API key")
+            }
         }
+    }
+}
+
+private struct ProviderList: View {
+    @Environment(AppStore.self) private var store
+    let select: (String) -> Void
+    let add: () -> Void
+
+    var body: some View {
+        HStack {
+            Text("Providers").font(.title3.weight(.semibold))
+            Spacer()
+            Button("Add provider…", action: add)
+        }
+        .frame(height: 30)
+        ForEach([true, false], id: \.self) { connected in
+            let accounts = store.accounts.filter { $0.connected == connected }
+            if !accounts.isEmpty {
+                HStack(spacing: 0) {
+                    Text(connected ? "Connected" : "Available").frame(width: 175, alignment: .leading)
+                    Text("Access").frame(width: 170, alignment: .leading)
+                    Text(connected ? "Remaining" : "Status")
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                .frame(height: 48)
+                ForEach(accounts) { account in
+                    Divider()
+                    Button { select(account.id) } label: {
+                        HStack(spacing: 0) {
+                            HStack(spacing: 9) {
+                                BrandMark(name: account.id)
+                                Text(account.id).fontWeight(.medium).lineLimit(2)
+                            }
+                            .frame(width: 175, alignment: .leading)
+                            VStack(spacing: 4) {
+                                ForEach(account.plans) { plan in access(plan) }
+                            }
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                .frame(width: 30, alignment: .trailing)
+                        }
+                        .padding(.vertical, 14)
+                        .frame(minHeight: 66)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func access(_ plan: AccountPlan) -> some View {
+        let meters = store.meters(forPlan: plan.id)
+        return HStack(spacing: 0) {
+            Text(plan.title).frame(width: 170, alignment: .leading)
+            if plan.ready {
+                let style = PlanStyle(plan.title)
+                if meters.isEmpty {
+                    RemainingBar(meter: nil, color: style.color)
+                    Text("Not reported").foregroundStyle(.secondary).frame(width: 150, alignment: .trailing)
+                } else {
+                    VStack(spacing: 5) {
+                        ForEach(meters, id: \.id) { meter in
+                            HStack(spacing: 0) {
+                                RemainingBar(meter: meter, color: style.color)
+                                Text(meter.remainingText).monospacedDigit().frame(width: 150, alignment: .trailing)
+                            }
+                            .help(meter.caption)
+                        }
+                    }
+                }
+            } else {
+                Spacer()
+                Text(plan.oauth ? "Sign in" : plan.local ? "Not reachable" : "Key needed")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout)
+        .frame(minHeight: 30)
     }
 }
 
@@ -212,14 +234,21 @@ private struct PlanRow: View {
                         Text(plan.providers.first?.url ?? "").font(.caption.monospaced()).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
                     } else {
-                        Text(plan.title).font(.callout)
+                        Text(plan.title).fontWeight(.medium)
                     }
                     Spacer()
-                    status(plan.ready ? "Ready" : (plan.keyed ? "No key" : "Not reachable"), ready: plan.ready)
+                    if !plan.ready {
+                        status(plan.keyed ? "No key" : "Not reachable", ready: false)
+                    }
                 }
             }
             let meters = store.meters(forPlan: plan.id)
-            if !meters.isEmpty { MeterList(meters: meters) }
+            if !meters.isEmpty {
+                MeterList(meters: meters, style: PlanStyle(plan.title))
+            } else if plan.ready && !plan.local {
+                RemainingBar(meter: nil, color: PlanStyle(plan.title).color)
+                Text("Usage not reported").font(.callout).foregroundStyle(.secondary)
+            }
             if account.id == "OpenAI" && !plan.oauth {
                 Picker("Daily free tokens", selection: Binding(
                     get: { store.allowanceValue(planId: plan.id, scope: "daily-tier") },
@@ -300,18 +329,23 @@ private struct KeyField: View {
     let label: String
     @State private var input = ""
     @State private var isSet = false
+    @State private var replacing = false
+    @State private var saving = false
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "key").foregroundStyle(.secondary).frame(width: 14)
-            if isSet {
+            if isSet && !replacing {
                 Text(label).font(.callout)
                 Spacer()
                 Text("Saved").font(.caption).foregroundStyle(.secondary)
+                Button("Replace…") { replacing = true }.controlSize(.small)
                 Button("Remove") {
+                    saving = true
                     Task {
                         await store.setKey(keyName: keyName, key: "")
                         isSet = store.hasKey(keyName)
+                        saving = false
                     }
                 }
                 .controlSize(.small)
@@ -320,134 +354,37 @@ private struct KeyField: View {
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(save)
+                if replacing {
+                    Button("Cancel") {
+                        input = ""
+                        replacing = false
+                    }
+                    .controlSize(.small)
+                }
                 Button("Save", action: save)
                     .controlSize(.small)
                     .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
+        .disabled(saving)
         .onAppear { isSet = store.hasKey(keyName) }
     }
 
     private func save() {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
+        guard !value.isEmpty, !saving else { return }
+        saving = true
         Task {
-            await store.setKey(keyName: keyName, key: value)
+            let saved = await store.setKey(keyName: keyName, key: value)
+            saving = false
+            guard saved else { return }
+            replacing = false
             input = ""
             isSet = store.hasKey(keyName)
         }
     }
 }
 
-// MARK: - Models
-
-private struct ModelsColumn: View {
-    @Environment(AppStore.self) private var store
-    @Binding var selectedAccount: String?
-    @Binding var selectedModel: String?
-    @Binding var query: String
-
-    var body: some View {
-        let sections = store.modelSections(account: selectedAccount, query: query)
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Filter models…", text: $query).textFieldStyle(.plain)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-                if let account = selectedAccount {
-                    Button {
-                        selectedAccount = nil
-                    } label: {
-                        Label("Filtered by \(account)", systemImage: "xmark.circle.fill")
-                            .labelStyle(TrailingIconLabelStyle())
-                    }
-                    .buttonStyle(.borderless)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.15), in: Capsule())
-                    .accessibilityLabel("Show all models")
-                }
-            }
-            .padding(12)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    if sections.ready.isEmpty && sections.unavailable.isEmpty {
-                        Text(selectedAccount.map { "\($0) lists no models yet." } ?? "No models match.")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 40)
-                    }
-                    if !sections.ready.isEmpty {
-                        header("Ready")
-                        ForEach(sections.ready, id: \.modelId) { row($0, ready: true) }
-                    }
-                    if !sections.unavailable.isEmpty {
-                        header("Unavailable")
-                        ForEach(sections.unavailable, id: \.modelId) { row($0, ready: false) }
-                    }
-                }
-                .padding(12)
-            }
-        }
-        .onChange(of: selectedAccount) { _, account in
-            if let model = selectedModel, let account,
-               !store.routes(for: model).contains(where: { $0.account == account }) {
-                selectedModel = nil
-            }
-        }
-    }
-
-    private func header(_ title: String) -> some View {
-        Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
-            .padding(.top, 6)
-    }
-
-    private func row(_ entry: UiModelRoutes, ready: Bool) -> some View {
-        let selected = selectedModel == entry.modelId
-        return VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) { selectedModel = selected ? nil : entry.modelId }
-            } label: {
-                HStack(spacing: 8) {
-                    Text(entry.modelId).fontWeight(selected ? .semibold : .regular)
-                    Spacer()
-                    Text(ready ? store.routeSummary(entry) : store.unavailableReason(entry))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(selected ? 90 : 0))
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(entry.modelId)
-            .accessibilityValue(selected ? "Expanded" : "Collapsed")
-            if selected {
-                RouteOrderList(model: entry.modelId)
-            }
-        }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(selected ? AnyShapeStyle(.quaternary.opacity(0.5)) : AnyShapeStyle(.clear),
-                    in: RoundedRectangle(cornerRadius: 8))
-        .opacity(ready || selected ? 1 : 0.6)
-    }
-}
-
-private struct TrailingIconLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.title
-            configuration.icon
-        }
-        .font(.caption)
-    }
-}
 
 // MARK: - Custom endpoints
 

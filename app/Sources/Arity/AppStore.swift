@@ -534,15 +534,19 @@ final class AppStore {
         client?.hasKey(keyName: keyName) ?? false
     }
 
-    func setKey(keyName: String, key: String) async {
-        guard let client else { return }
+    @discardableResult
+    func setKey(keyName: String, key: String) async -> Bool {
+        guard let client else { return false }
+        errorBanner = nil
         do {
             try await Task.detached(priority: .userInitiated) {
                 try client.setKey(keyName: keyName, key: key)
             }.value
             await self.refreshSettingsData()
+            return true
         } catch {
             self.errorBanner = error.localizedDescription
+            return false
         }
     }
 

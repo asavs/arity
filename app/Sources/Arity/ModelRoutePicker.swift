@@ -43,9 +43,6 @@ struct ModelRoutePicker: View {
     }
 }
 
-/// One model's routes in send order, shown when its row is expanded in Settings. Drag handles
-/// appear only where there is something to reorder, and wire pickers only where a route has
-/// more than one wire.
 struct RouteOrderList: View {
     @Environment(AppStore.self) private var store
     let model: String
@@ -56,25 +53,16 @@ struct RouteOrderList: View {
 
     private var routes: [UiPlanRoute] { store.routes(for: model) }
 
-    private var next: UiPlanRoute? {
-        (dragOrder ?? routes).first { $0.ready && $0.enabled }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if routes.count > 1 {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("New chats use").foregroundStyle(.secondary)
-                    Text(next?.title ?? "Enable a connected route to send")
-                        .fontWeight(.medium)
-                }
-                .font(.callout)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Text("Plan priority").fontWeight(.medium).frame(width: 318, alignment: .leading)
+                Text("Remaining").font(.callout).foregroundStyle(.secondary)
             }
+            .padding(.top, 16).frame(height: 60)
             ForEach(dragOrder ?? routes) { route in
+                Divider()
                 row(route).id(route.modelId + "/" + route.id)
-            }
-            if let error = store.routeSaveError {
-                Text(error).font(.caption).foregroundStyle(.red)
             }
         }
         .onChange(of: dragging) { _, source in
@@ -89,9 +77,10 @@ struct RouteOrderList: View {
         return HStack(alignment: .center, spacing: 8) {
             if group.count > 1 {
                 handle(route, in: group, title: title)
-            } else if routes.count > 1 {
+            } else {
                 Color.clear.frame(width: 24, height: 1)
             }
+            BrandMark(name: route.account)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).fontWeight(.medium)
                 Text(route.ready ? route.allowance : store.blocker(route))
@@ -100,7 +89,16 @@ struct RouteOrderList: View {
                     WirePicker(route: route, routes: routes)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(width: 254, alignment: .leading)
+            if route.meters.isEmpty {
+                let style = PlanStyle(route.title)
+                RemainingBar(meter: nil, color: style.color).frame(maxWidth: style.width)
+                Spacer(minLength: 0)
+                Text("Not reported").font(.callout).foregroundStyle(.secondary)
+            } else {
+                MeterList(meters: route.meters, style: PlanStyle(route.title), compact: true)
+                    .frame(maxWidth: .infinity)
+            }
             Toggle("Use \(title) for \(route.modelId)", isOn: Binding(get: { enabled }, set: { on in
                 guard enabled != on else { return }
                 var ordered = routes.filter { $0.id != route.id }
@@ -112,6 +110,9 @@ struct RouteOrderList: View {
             .controlSize(.mini)
             .labelsHidden()
         }
+        .padding(.vertical, 14)
+        .frame(minHeight: 80)
+        .background(dragging == route.id ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
         .opacity(enabled ? 1 : 0.6)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bounds[route.id] = $0 }
     }
@@ -121,7 +122,7 @@ struct RouteOrderList: View {
         return VStack(spacing: 2) {
             ForEach(0..<3) { _ in
                 HStack(spacing: 2) {
-                    ForEach(0..<3) { _ in Circle().frame(width: 3, height: 3) }
+                    ForEach(0..<2) { _ in Circle().frame(width: 3, height: 3) }
                 }
             }
         }
@@ -201,52 +202,8 @@ private struct WirePicker: View {
                     ? " · " + endpoint.provider : "")).tag(endpoint.spec)
             }
         }
-        .pickerStyle(.segmented)
+        .pickerStyle(.menu)
         .controlSize(.small)
-        .fixedSize()
-    }
-}
-
-/// Usage windows as bars: locally counted daily tokens and windows the provider reported.
-struct MeterList: View {
-    let meters: [UiMeter]
-
-    private func compact(_ value: UInt64) -> String {
-        Int(clamping: value).formatted(.number.notation(.compactName))
-    }
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 10)) { clock in
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(meters, id: \.id) { meter in
-                    let counted = meter.source == "arity"
-                    let reset = meter.resetsAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-                    VStack(alignment: .leading, spacing: 2) {
-                        if meter.limit > 0 {
-                            ProgressView(value: Double(min(meter.used, meter.limit)), total: Double(meter.limit))
-                                .controlSize(.small)
-                                .accessibilityLabel(counted ? "Daily token usage in Arity" : meter.label)
-                        }
-                        if counted {
-                            let pool = meter.id.split(separator: ":").last.map { " · \($0)" } ?? ""
-                            Text("\(compact(meter.used)) / \(compact(meter.limit)) daily tokens\(pool) · resets 00:00 UTC")
-                                .help("Counted locally across models in this pool. OpenAI decides which requests qualify.")
-                        } else {
-                            let amount = meter.unit == "percent"
-                                ? "\((Double(meter.used) * 100 / Double(max(meter.limit, 1))).formatted(.number.precision(.fractionLength(0))))% used"
-                                : "\(compact(meter.used)) / \(compact(meter.limit))"
-                            HStack {
-                                Text("\(meter.label) · \(amount)")
-                                Spacer()
-                                Text(reset.map { $0 <= clock.date ? "Reset passed" : "Resets \($0.formatted(date: .omitted, time: .shortened))" } ?? "")
-                            }
-                            .help(meter.observedMs.map { "Last reported \(Date(timeIntervalSince1970: Double($0) / 1000).formatted())" } ?? "")
-                        }
-                    }
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                }
-            }
-        }
+        .frame(maxWidth: 230, alignment: .leading)
     }
 }
