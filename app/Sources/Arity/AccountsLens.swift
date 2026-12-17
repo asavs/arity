@@ -96,7 +96,7 @@ extension AppStore {
         let configured = Set(allowanceSettings.filter { !$0.value.isEmpty }.map(\.account))
         return accounts.compactMap { account in
             let visible = account.displayPlans.filter { plan in
-                if plan.ready || account.custom || configured.contains(plan.id) || seenLocalPlans.contains(plan.id) {
+                if account.custom || configured.contains(plan.id) || seenReadyPlans.contains(plan.id) {
                     return true
                 }
                 return plan.providers.contains { provider in

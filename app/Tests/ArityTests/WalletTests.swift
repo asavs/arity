@@ -42,6 +42,21 @@ import Testing
 }
 
 @MainActor
+@Test func removedBuiltinKeyStaysRepairableForTheSession() async throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    #expect(await store.setKey(keyName: "openai", key: "fixture"))
+    let plan = try #require(store.configuredAccounts.first?.plans.first)
+    #expect(plan.ready)
+    #expect(await store.setKey(keyName: "openai", key: ""))
+    let repair = try #require(store.configuredAccounts.first?.plans.first)
+    #expect(repair.id == plan.id)
+    #expect(!repair.ready)
+    #expect(repair.keyName == "openai")
+}
+
+@MainActor
 @Test func missingCredentialsAndLostLocalProbeKeepRepairablePlansVisible() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
