@@ -1,6 +1,28 @@
 import ArityCore
 import SwiftUI
 
+struct PlanName: View {
+    let title: String
+    let kind: PlanKind?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+            if let kind {
+                let subscription = kind == .subscription
+                let label = subscription ? "Subscription" : "API key"
+                Image(systemName: subscription ? "calendar" : "key")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .help(label)
+                    .accessibilityLabel(label)
+                    .accessibilityHidden(title.localizedCaseInsensitiveContains(label))
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct BrandMark: View {
     let name: String
 

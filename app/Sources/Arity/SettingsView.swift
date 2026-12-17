@@ -173,7 +173,7 @@ private struct ProviderList: View {
     private func access(_ plan: AccountPlan) -> some View {
         let meters = store.meters(forPlan: plan.id)
         return HStack(spacing: 0) {
-            Text(plan.accessTitle).frame(width: 150, alignment: .leading)
+            PlanName(title: plan.accessTitle, kind: plan.kind).frame(width: 150, alignment: .leading)
             if plan.ready && plan.local && meters.isEmpty {
                 Spacer()
                 Text("Running").foregroundStyle(.secondary)
@@ -228,10 +228,11 @@ private struct PlanRow: View {
             } else {
                 HStack {
                     if account.custom {
-                        Text(plan.providers.first?.url ?? "").font(.caption.monospaced()).foregroundStyle(.secondary)
+                        PlanName(title: plan.providers.first?.url ?? "", kind: plan.kind)
+                            .font(.caption.monospaced()).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
                     } else {
-                        Text(plan.accessTitle).fontWeight(.medium)
+                        PlanName(title: plan.accessTitle, kind: plan.kind).fontWeight(.medium)
                     }
                     Spacer()
                     if !plan.ready {
@@ -265,7 +266,7 @@ private struct PlanRow: View {
     private var chatGPT: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("ChatGPT").font(.callout)
+                PlanName(title: "ChatGPT", kind: plan.kind).font(.callout)
                 Text(store.codexAccount ?? "Not signed in").font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
             }
@@ -286,7 +287,7 @@ private struct PlanRow: View {
         let host = url.map { "\($0.host() ?? "")\($0.port.map { ":\($0)" } ?? "")" } ?? ""
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Local inference").font(.callout)
+                PlanName(title: "Local inference", kind: plan.kind).font(.callout)
                 Text(host).font(.caption.monospaced()).foregroundStyle(.secondary)
             }
             Spacer()

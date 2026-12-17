@@ -83,7 +83,8 @@ struct RouteOrderList: View {
             }
             BrandMark(name: route.account)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.body.weight(.medium)).foregroundStyle(Color.primary)
+                PlanName(title: title, kind: store.planKind(for: route))
+                    .font(.body.weight(.medium)).foregroundStyle(Color.primary)
                 if !enabled {
                     Text("Off")
                 } else if !route.ready {

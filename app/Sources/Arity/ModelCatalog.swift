@@ -170,11 +170,12 @@ private struct CatalogRow: View {
                 VStack(spacing: 5) {
                     HStack(spacing: 5) {
                         BrandMark(name: route.account)
-                        Text(route.title).font(.callout.weight(.medium)).lineLimit(1)
+                        PlanName(title: route.title, kind: store.planKind(for: route))
+                            .font(.callout.weight(.medium)).lineLimit(1)
                     }
                     RemainingBar(meter: route.meters.first, color: style.color)
                 }
-                    .frame(width: max(style.width, 122))
+                    .frame(width: max(style.width, 142))
                     .padding(.horizontal, 10).padding(.vertical, 7)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(0.18)))

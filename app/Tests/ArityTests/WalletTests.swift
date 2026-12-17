@@ -19,6 +19,36 @@ import Testing
 }
 
 @MainActor
+@Test func planIconsDistinguishSubscriptionFromKeyAuthentication() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    try client.upsertProvider(name: "go-alias", url: "https://opencode.ai/inference/go/openai/v1/",
+                              wire: "chat_completions", needsKey: true, keyName: "opencode",
+                              sessionHeader: "x-opencode-session", models: ["gpt-4.1"])
+    try client.upsertProvider(name: "OpenCode Go", url: "https://work.invalid/v1",
+                              wire: "responses", needsKey: true, keyName: "work",
+                              sessionHeader: nil, models: ["gpt-4.1"])
+    store.providers = try client.listProviders()
+    store.reloadRoutes()
+    let openCode = try #require(store.accounts.first { $0.id == "OpenCode" })
+    #expect(openCode.plans.allSatisfy { $0.keyed })
+    #expect(openCode.plans.first { $0.title == "OpenCode Zen" }?.kind == .apiKey)
+    #expect(openCode.plans.first { $0.title == "OpenCode Go" }?.kind == .subscription)
+    let openAI = try #require(store.accounts.first { $0.id == "OpenAI" })
+    #expect(openAI.plans.first { $0.oauth }?.kind == .subscription)
+    #expect(openAI.plans.first { $0.keyed }?.kind == .apiKey)
+    let local = try #require(store.accounts.first { $0.id == "This Mac" }?.plans.first)
+    #expect(local.kind == nil)
+    let routes = store.routes(for: "gpt-4.1")
+    let go = try #require(routes.first { $0.account == "OpenCode" })
+    let custom = try #require(routes.first { $0.account == "OpenCode Go" })
+    #expect(store.planKind(for: go) == .subscription)
+    #expect(store.planKind(for: custom) == .apiKey)
+}
+
+@MainActor
 @Test func disconnectOpenCodeRemovesOnlyTheSharedLocalKey() async throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

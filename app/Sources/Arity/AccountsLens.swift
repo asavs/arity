@@ -5,6 +5,11 @@ extension UiProviderConfig: Identifiable {
     public var id: String { name }
 }
 
+enum PlanKind {
+    case subscription
+    case apiKey
+}
+
 /// One credential at one endpoint inside an account, possibly reached over several wire providers.
 struct AccountPlan: Identifiable, Equatable {
     let id: String
@@ -15,6 +20,13 @@ struct AccountPlan: Identifiable, Equatable {
     var oauth: Bool { providers.contains { $0.name == "codex" } }
     var local: Bool { providers.contains(where: \.local) }
     var keyed: Bool { providers.contains(where: \.needsKey) }
+
+    var kind: PlanKind? {
+        if oauth || (providers.first?.account == "OpenCode" && title == "OpenCode Go") {
+            return .subscription
+        }
+        return keyed ? .apiKey : nil
+    }
 }
 
 /// What Settings lists on the left: OpenAI, This Mac, OpenCode, Nous, then custom endpoints.
@@ -41,6 +53,10 @@ enum AccountRank: Equatable {
 }
 
 extension AppStore {
+    func planKind(for route: UiPlanRoute) -> PlanKind? {
+        accounts.first { $0.id == route.account }?.plans.first { $0.id == route.planId }?.kind
+    }
+
     var accounts: [Account] {
         var names: [String] = []
         var plans: [String: [AccountPlan]] = [:]
