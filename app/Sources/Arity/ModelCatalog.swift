@@ -132,7 +132,7 @@ private struct CatalogRow: View {
         else if !route.ready { status = store.blocker(route) }
         else if let meter = route.meters.first, meter.limit > 0 { status = "\(meter.remainingText) left · \(meter.caption)" }
         else { status = route.allowance }
-        return "\(route.title) · \(status)"
+        return "\(route.displayTitle) · \(status)"
     }
 
     private var segments: some View {
@@ -170,7 +170,7 @@ private struct CatalogRow: View {
                 VStack(spacing: 5) {
                     HStack(spacing: 5) {
                         BrandMark(name: route.account)
-                        PlanName(title: route.title, kind: store.planKind(for: route))
+                        PlanName(title: route.displayTitle, kind: store.planKind(for: route))
                             .font(.callout.weight(.medium)).lineLimit(1)
                     }
                     RemainingBar(meter: route.meters.first, color: style.color)

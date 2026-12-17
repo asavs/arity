@@ -144,7 +144,8 @@ struct SettingsView: View {
             } else {
                 HStack(spacing: 9) {
                     BrandMark(name: account.id)
-                    PlanName(title: plan.title, kind: plan.kind).font(.title3.weight(.semibold))
+                    PlanName(title: plan.title == account.id ? account.displayName : plan.title, kind: plan.kind)
+                        .font(.title3.weight(.semibold))
                 }
                 .frame(minHeight: 30)
                 if plan.ready && !meters.isEmpty {
@@ -203,7 +204,7 @@ private struct ProviderList: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 9) {
                     BrandMark(name: account.id)
-                    Text(account.id).fontWeight(.semibold)
+                    Text(account.displayName).fontWeight(.semibold)
                 }
                 .frame(minHeight: 34)
                 ForEach(account.plans) { plan in
@@ -221,7 +222,7 @@ private struct ProviderList: View {
                     .buttonStyle(.plain)
                     .focused($focused, equals: plan.id)
                     .onHover { inside in hovered = inside ? plan.id : nil }
-                    .accessibilityHint("Show \(account.id) plan details")
+                    .accessibilityHint("Show \(account.displayName) plan details")
                 }
             }
             .padding(.vertical, 7)
@@ -405,7 +406,7 @@ private struct AddPlanSheet: View {
                 if let account {
                     HStack(spacing: 9) {
                         BrandMark(name: account.id)
-                        Text(account.id).fontWeight(.semibold)
+                        Text(account.displayName).fontWeight(.semibold)
                     }
                     if let plan {
                         if !plan.local && plan.accessTitle != "API key" {
@@ -442,7 +443,7 @@ private struct AddPlanSheet: View {
                     Text("Choose a provider").foregroundStyle(.secondary)
                     LazyVGrid(columns: columns, spacing: 10) {
                         ForEach(providers) { provider in
-                            SetupTile(title: provider.id) {
+                            SetupTile(title: provider.displayName) {
                                 BrandMark(name: provider.id, size: 22)
                             } action: {
                                 providerID = provider.id

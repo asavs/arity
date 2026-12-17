@@ -61,6 +61,12 @@ struct AccountPlan: Identifiable, Equatable {
 struct Account: Identifiable, Equatable {
     static let builtin = ["OpenAI", "This Mac", "OpenCode", "Nous"]
 
+    static func displayName(for id: String) -> String {
+        id == "This Mac" ? "Local server" : id
+    }
+
+    var displayName: String { Self.displayName(for: id) }
+
     let id: String
     let plans: [AccountPlan]
 
@@ -198,12 +204,12 @@ extension AppStore {
             return entry.routes.isEmpty ? "No routes" : "All routes off"
         }
         let reason = blocker(route)
-        return reason == "Not reachable" ? "\(route.account) not reachable" : reason
+        return reason == "Not reachable" ? "\(Account.displayName(for: route.account)) not reachable" : reason
     }
 
     /// "ChatGPT", "ChatGPT → OpenAI API key", or "ChatGPT +2" for the enabled routes in order.
     func routeSummary(_ entry: UiModelRoutes) -> String {
-        let titles = entry.routes.filter(\.enabled).map(\.title)
+        let titles = entry.routes.filter(\.enabled).map(\.displayTitle)
         switch titles.count {
         case 0: return "Off"
         case 1: return titles[0]

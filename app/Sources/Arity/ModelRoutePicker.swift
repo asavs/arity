@@ -3,6 +3,7 @@ import SwiftUI
 
 extension UiPlanRoute: Identifiable {
     public var id: String { preferenceKey }
+    var displayTitle: String { account == title ? Account.displayName(for: account) : title }
     var selected: UiModelOption { endpoints.first { $0.spec == spec } ?? endpoints[0] }
 }
 
@@ -74,7 +75,7 @@ struct RouteOrderList: View {
     private func row(_ route: UiPlanRoute) -> some View {
         let enabled = route.enabled
         let group = routes.filter { $0.enabled == enabled }
-        let title = route.title
+        let title = route.displayTitle
         return HStack(alignment: .center, spacing: 8) {
             if group.count > 1 {
                 handle(route, in: group, title: title)
@@ -107,7 +108,7 @@ struct RouteOrderList: View {
                 VStack(spacing: 6) {
                     ForEach(route.meters, id: \.id) { meter in
                         HStack {
-                            let style = PlanStyle(title)
+                            let style = PlanStyle(route.title)
                             RemainingBar(meter: meter, color: style.color).frame(maxWidth: style.width)
                             Spacer(minLength: 0)
                             if route.meters.count > 1 { Text(meter.caption).foregroundStyle(.secondary) }
@@ -139,7 +140,7 @@ struct RouteOrderList: View {
 
     private func routeDetails(_ route: UiPlanRoute) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Toggle("Use \(route.title) for \(model)", isOn: Binding(get: { route.enabled }, set: { on in
+            Toggle("Use \(route.displayTitle) for \(model)", isOn: Binding(get: { route.enabled }, set: { on in
                 guard route.enabled != on else { return }
                 var ordered = routes.filter { $0.id != route.id }
                 let index = on ? ordered.firstIndex { !$0.enabled } ?? ordered.endIndex : ordered.endIndex
