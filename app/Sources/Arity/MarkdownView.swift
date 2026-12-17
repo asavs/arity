@@ -612,10 +612,12 @@ private struct MarkdownBlocksView: View {
     }
 }
 
-/// Content-derived identities so a block keeps its view state (an expanded code
-/// block's "Copied" feedback, a table's edge fades) when an earlier block is
-/// inserted or a later block streams in. Positional `id: \.offset` re-identified
-/// every block after the change.
+/// Kind-and-ordinal identities so a block keeps its view state (a code block's
+/// horizontal scroll offset, a table's edge fades) across updates: a block that
+/// grows while streaming keeps the same kind and ordinal, so its view is not
+/// recreated, while a block inserted earlier shifts only same-kind ordinals
+/// after it. Positional `id: \.offset` re-identified every block after any
+/// change, and content hashes reset a growing block on every token.
 private enum MarkdownIdentity {
     struct Entry {
         let id: String
@@ -625,62 +627,25 @@ private enum MarkdownIdentity {
     static func identified(_ blocks: [MarkdownBlock]) -> [Entry] {
         var counts: [String: Int] = [:]
         return blocks.map { block in
-            let seed = seed(for: block)
-            let occurrence = counts[seed, default: 0]
-            counts[seed] = occurrence + 1
-            return Entry(id: "\(seed)#\(occurrence)", block: block)
+            let kind = kind(for: block)
+            let ordinal = counts[kind, default: 0]
+            counts[kind] = ordinal + 1
+            return Entry(id: "\(kind)-\(ordinal)", block: block)
         }
     }
 
-    private static func seed(for block: MarkdownBlock) -> String {
-        var hasher = Hasher()
-        hash(block, into: &hasher)
-        return String(hasher.finalize(), radix: 16)
-    }
-
-    private static func hash(_ block: MarkdownBlock, into hasher: inout Hasher) {
+    private static func kind(for block: MarkdownBlock) -> String {
         switch block {
-        case let .heading(level, text):
-            hasher.combine(1)
-            hasher.combine(level)
-            hash(text, into: &hasher)
-        case let .paragraph(text):
-            hasher.combine(2)
-            hash(text, into: &hasher)
-        case let .list(ordered, items):
-            hasher.combine(3)
-            hasher.combine(ordered)
-            for item in items {
-                hasher.combine(item.ordinal)
-                hasher.combine(item.checked)
-                for child in item.blocks { hash(child, into: &hasher) }
-            }
-        case let .quote(blocks):
-            hasher.combine(4)
-            for child in blocks { hash(child, into: &hasher) }
-        case let .code(language, code):
-            hasher.combine(5)
-            hasher.combine(language)
-            hasher.combine(code)
-        case let .table(table):
-            hasher.combine(6)
-            for cell in table.header { hash(cell, into: &hasher) }
-            for row in table.rows {
-                for cell in row { hash(cell, into: &hasher) }
-            }
-        case .rule:
-            hasher.combine(7)
-        case let .displayMath(text):
-            hasher.combine(8)
-            hash(text, into: &hasher)
-        case let .displayText(text):
-            hasher.combine(9)
-            hash(text, into: &hasher)
+        case .heading: "heading"
+        case .paragraph: "paragraph"
+        case .list: "list"
+        case .quote: "quote"
+        case .code: "code"
+        case .table: "table"
+        case .rule: "rule"
+        case .displayMath: "displayMath"
+        case .displayText: "displayText"
         }
-    }
-
-    private static func hash(_ text: AttributedString, into hasher: inout Hasher) {
-        hasher.combine(String(text.characters))
     }
 }
 

@@ -681,12 +681,24 @@ private struct HaltedBanner: View {
                 Text("Thread halted")
                     .font(.callout.weight(.medium))
                 if let errorText {
-                    Text(errorText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .lineLimit(expanded ? nil : 3)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if expanded {
+                        ScrollView(.vertical) {
+                            Text(errorText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 160)
+                    } else {
+                        Text(errorText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if isLong {
                         Button(expanded ? "Show Less" : "Show More") {
                             expanded.toggle()
