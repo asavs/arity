@@ -20,7 +20,13 @@ struct SettingsView: View {
         let provider = selectedProvider
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                if let title = section == "Providers" ? provider?.title : selection {
+                if case .openAI = provider {
+                    Button { selection = nil } label: {
+                        Label("Providers", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back to Providers")
+                } else if let title = section == "Providers" ? provider?.title : selection {
                     Button(section) { self.selection = nil }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
@@ -262,11 +268,12 @@ private struct OpenAIPlanDetail: View {
     var body: some View {
         let meters = store.meters(forPlan: plan.id)
         VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 9) {
-                BrandMark(name: "OpenAI")
-                PlanName(title: ProviderDestination.openAI(plan).title, kind: plan.kind).font(.title3.weight(.semibold))
+            let title = ProviderDestination.openAI(plan).title
+            if let key = plan.providers.first(where: \.needsKey)?.keyName, !plan.oauth {
+                KeyField(keyName: key, label: "API key", disconnectOpenCode: false, apiTitle: title)
+            } else {
+                OpenAIHeading(title: title, kind: plan.kind)
             }
-            .frame(minHeight: 30)
             if plan.oauth {
                 HStack {
                     Text(store.codexAccount ?? "Not signed in").foregroundStyle(.secondary)
@@ -282,20 +289,30 @@ private struct OpenAIPlanDetail: View {
                     }
                 }
             } else {
-                if let key = plan.providers.first(where: \.needsKey)?.keyName {
-                    KeyField(keyName: key, label: "API key", disconnectOpenCode: false)
-                }
                 DailyAllowances(plan: plan, meters: meters)
-                    .padding(.leading, 22)
+                    .padding(.leading, 25)
             }
             let limits = meters.filter { $0.dailyPool == nil }
             if plan.ready && !limits.isEmpty {
                 MeterList(meters: limits, style: PlanStyle(plan.title))
-                    .padding(.leading, plan.oauth ? 0 : 22)
+                    .padding(.leading, plan.oauth ? 0 : 25)
             } else if plan.ready && plan.oauth {
                 UnreportedUsage(plan: plan)
             }
         }
+    }
+}
+
+private struct OpenAIHeading: View {
+    let title: String
+    let kind: PlanKind?
+
+    var body: some View {
+        HStack(spacing: 9) {
+            BrandMark(name: "OpenAI")
+            PlanName(title: title, kind: kind).font(.title3.weight(.semibold))
+        }
+        .frame(minHeight: 30)
     }
 }
 
@@ -494,6 +511,7 @@ private struct KeyField: View {
     let keyName: String
     let label: String
     let disconnectOpenCode: Bool
+    var apiTitle: String? = nil
     @State private var input = ""
     @State private var isSet = false
     @State private var replacing = false
@@ -501,34 +519,28 @@ private struct KeyField: View {
     @State private var confirmingDisconnect = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "key").foregroundStyle(.secondary).frame(width: 14)
-            if isSet && !replacing {
-                Text(label).font(.callout)
-                Spacer()
-                Text("Saved").font(.caption).foregroundStyle(.secondary)
-                Button("Replace…") { replacing = true }.controlSize(.small)
-                if !disconnectOpenCode {
-                    Button("Remove", action: remove).controlSize(.small)
+        Group {
+            if let apiTitle {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) {
+                        OpenAIHeading(title: apiTitle, kind: .apiKey).fixedSize()
+                        Spacer(minLength: 0)
+                        controls.frame(maxWidth: 340, alignment: .trailing)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        OpenAIHeading(title: apiTitle, kind: .apiKey)
+                        controls.padding(.leading, 25)
+                    }
                 }
             } else {
-                if disconnectOpenCode {
-                    Text(label).font(.callout)
-                }
-                SecureField(label, text: $input, prompt: Text(disconnectOpenCode ? "Paste key" : "Paste \(label)"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(save)
-                if replacing {
-                    Button("Cancel") {
-                        input = ""
-                        replacing = false
+                HStack(spacing: 8) {
+                    Image(systemName: "key").foregroundStyle(.secondary).frame(width: 14)
+                    if isSet && !replacing || disconnectOpenCode {
+                        Text(label).font(.callout)
                     }
-                    .controlSize(.small)
+                    if isSet && !replacing { Spacer() }
+                    controls
                 }
-                Button("Save", action: save)
-                    .controlSize(.small)
-                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .disabled(saving)
@@ -545,6 +557,34 @@ private struct KeyField: View {
                 } message: {
                     Text("Removes the saved OpenCode key from Arity on this Mac. Zen, Go and any other endpoints using this key will need it again. This won’t revoke the key or cancel a subscription.")
                 }
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            if isSet && !replacing {
+                Text("Saved").font(.caption).foregroundStyle(.secondary)
+                Button("Replace…") { replacing = true }.controlSize(.small)
+                if !disconnectOpenCode {
+                    Button("Remove", action: remove).controlSize(.small)
+                }
+            } else {
+                SecureField(label, text: $input, prompt: Text(disconnectOpenCode || apiTitle != nil ? "Paste key" : "Paste \(label)"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: apiTitle == nil ? nil : 165)
+                    .onSubmit(save)
+                if replacing {
+                    Button("Cancel") {
+                        input = ""
+                        replacing = false
+                    }
+                    .controlSize(.small)
+                }
+                Button("Save", action: save)
+                    .controlSize(.small)
+                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
     }
 
