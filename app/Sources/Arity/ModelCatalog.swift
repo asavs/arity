@@ -32,7 +32,6 @@ struct ModelCatalog: View {
     @Environment(AppStore.self) private var store
     @State private var query = ""
     @State private var searching = false
-    @FocusState private var searchFocus: Bool
     let select: (String) -> Void
 
     var body: some View {
@@ -43,12 +42,8 @@ struct ModelCatalog: View {
             HStack {
                 Text("Models").font(.title3.weight(.semibold))
                 Spacer()
-                if searching {
-                    TextField("Find model", text: $query)
-                        .textFieldStyle(.roundedBorder).frame(width: 165)
-                        .focused($searchFocus)
-                        .onAppear { searchFocus = true }
-                }
+                CatalogSearch(query: $query, expanded: $searching)
+                    .frame(width: 180, height: 24)
                 Button {
                     query = ""
                     searching.toggle()
@@ -66,13 +61,13 @@ struct ModelCatalog: View {
                 Text("Plan priority")
             }
             .font(.callout).foregroundStyle(.secondary)
-            .frame(height: 38)
+            .frame(height: 32)
             ForEach(makers, id: \.self) { maker in
                 HStack(spacing: 9) {
                     BrandMark(name: maker == "Google" ? "Gemini" : maker)
                     Text(maker).fontWeight(.semibold)
                 }
-                .padding(.top, 10).frame(height: 46)
+                .padding(.top, 8).frame(height: 40)
                 ForEach(groups[maker] ?? [], id: \.modelId) { entry in
                     CatalogRow(entry: entry) { select(entry.modelId) }
                 }
@@ -104,7 +99,7 @@ private struct CatalogRow: View {
                 Text(entry.modelId).lineLimit(2).truncationMode(.middle)
                     .frame(width: 140, alignment: .leading)
                     .padding(.leading, 25).padding(.trailing, 10)
-                    .frame(minHeight: 40).contentShape(Rectangle())
+                    .frame(minHeight: 38).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(entry.modelId)
@@ -115,19 +110,20 @@ private struct CatalogRow: View {
             .layoutPriority(1)
             Spacer(minLength: 6)
             if let route = entry.routes.first(where: { $0.id == hovered }), drag == nil {
-                Text(description(route)).font(.callout).lineLimit(1).foregroundStyle(.secondary)
+                Text(description(route)).font(.callout).lineLimit(1).foregroundStyle(.primary)
                     .allowsHitTesting(false)
             } else if entry.preferredSpec == nil {
                 Text(store.unavailableReason(entry)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Button(action: select) {
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                    .frame(width: 30, height: 40, alignment: .trailing).contentShape(Rectangle())
+                    .frame(width: 30, height: 38, alignment: .trailing).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Show \(entry.modelId) plans")
         }
-        .frame(minHeight: 44)
+        .frame(minHeight: 38)
+        .zIndex(drag == nil ? 0 : 1)
     }
 
     private func description(_ route: UiPlanRoute) -> String {
@@ -155,8 +151,14 @@ private struct CatalogRow: View {
         let target = drag?.target == route.id
         return RemainingBar(meter: route.meters.first, color: style.color)
         .frame(width: style.width)
-        .opacity(lifted ? 0.25 : !route.enabled ? 0.4 : route.ready ? 1 : 0.7)
-        .overlay(RoundedRectangle(cornerRadius: 5).stroke(focused || target ? style.color : .clear).padding(-2))
+        .opacity(lifted ? 0.12 : !route.enabled ? 0.4 : route.ready ? 1 : 0.7)
+        .overlay {
+            if lifted {
+                RoundedRectangle(cornerRadius: 4).strokeBorder(style.color, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            } else if focused || target {
+                RoundedRectangle(cornerRadius: 5).stroke(style.color, lineWidth: 1.5).padding(-2)
+            }
+        }
         .frame(height: 36)
         .contentShape(Rectangle())
         .onHover { inside in
@@ -175,6 +177,7 @@ private struct CatalogRow: View {
                     .frame(width: max(style.width, 122))
                     .padding(.horizontal, 10).padding(.vertical, 7)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(0.18)))
                     .shadow(radius: 4, y: 2).offset(x: drag.offset, y: -38)
                     .allowsHitTesting(false)
             }

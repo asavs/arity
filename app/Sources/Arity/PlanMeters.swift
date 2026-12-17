@@ -72,26 +72,26 @@ struct RemainingBar: View {
     var body: some View {
         GeometryReader { proxy in
             if let remaining = meter?.fractionRemaining {
-                RoundedRectangle(cornerRadius: 3).fill(color.opacity(0.22))
+                RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.26))
                     .overlay(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 3).fill(color).frame(width: proxy.size.width * remaining)
                     }
             } else {
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(color.opacity(0.16))
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(color.opacity(0.28))
                     .overlay {
                         Path { path in
-                            for x in stride(from: -12, to: proxy.size.width, by: 6) {
+                            for x in stride(from: -12, to: proxy.size.width, by: 8) {
                                 path.move(to: CGPoint(x: x, y: proxy.size.height))
                                 path.addLine(to: CGPoint(x: x + proxy.size.height, y: 0))
                             }
                         }
-                        .stroke(color.opacity(0.65), lineWidth: 1.5)
+                        .stroke(color.opacity(0.43), lineWidth: 1)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
             }
         }
-        .frame(height: 10)
+        .frame(height: 12)
         .accessibilityLabel(meter?.caption ?? "Usage")
         .accessibilityValue(meter?.remainingText ?? "Not reported")
     }
@@ -100,38 +100,30 @@ struct RemainingBar: View {
 struct MeterList: View {
     let meters: [UiMeter]
     let style: PlanStyle
-    var compact = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 10)) { clock in
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(meters, id: \.id) { meter in
                     VStack(alignment: .leading, spacing: 5) {
-                        if compact {
-                            HStack {
-                                RemainingBar(meter: meter, color: style.color).frame(maxWidth: style.width)
-                                Spacer(minLength: 0)
-                                Text(meter.remainingText).monospacedDigit()
-                            }
-                            Text(meter.caption).foregroundStyle(.secondary)
-                        } else {
-                            HStack {
-                                Text(meter.caption)
-                                Spacer()
-                                Text(meter.limit == 0 ? meter.remainingText : "\(meter.remainingText) left").monospacedDigit()
-                            }
-                            RemainingBar(meter: meter, color: style.color)
+                        HStack {
+                            Text(meter.caption)
+                            Spacer()
+                            Text(meter.limit == 0 ? meter.remainingText : "\(meter.remainingText) left").monospacedDigit()
                         }
+                        RemainingBar(meter: meter, color: style.color)
                         if meter.source == "arity" {
-                            Text("Counted by Arity · resets 00:00 UTC")
+                            Text("Counted by Arity")
                                 .help("OpenAI decides which requests qualify.")
-                        } else if let ms = meter.resetsAtMs {
+                        } else if let observed = meter.observedMs {
+                            Text("Reported \(Date(timeIntervalSince1970: Double(observed) / 1000).formatted())")
+                        }
+                        if let ms = meter.resetsAtMs {
                             let reset = Date(timeIntervalSince1970: Double(ms) / 1000)
                             Text(reset <= clock.date ? "Reset passed" : "Resets \(reset.formatted(date: .abbreviated, time: .shortened))")
                         }
                     }
                     .font(.caption)
-                    .help(meter.observedMs.map { "Last reported \(Date(timeIntervalSince1970: Double($0) / 1000).formatted())" } ?? "")
                 }
             }
         }

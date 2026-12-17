@@ -11,27 +11,20 @@ struct SettingsView: View {
     @State private var showAddProvider = false
     @State private var editing: UiProviderConfig?
 
-    private var preferredHeight: CGFloat {
-        if section == "Providers" { return selection == nil ? 580 : 440 }
-        return selection == nil ? 758 : 440
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Done")
-                Button(section) { selection = nil }.buttonStyle(.plain)
-                    .foregroundStyle(selection == nil ? .primary : .secondary)
                 if let selection {
+                    Button(section) { self.selection = nil }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     Text(selection).fontWeight(.medium).lineLimit(1)
+                } else {
+                    Text(section).fontWeight(.medium)
                 }
                 Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 20)
             .frame(height: 52)
@@ -63,8 +56,8 @@ struct SettingsView: View {
                 Text(message).font(.callout).foregroundStyle(.red).padding(8)
             }
         }
-        .frame(width: min(1040, (NSScreen.main?.visibleFrame.width ?? 1120) - 80),
-               height: min(preferredHeight, (NSScreen.main?.visibleFrame.height ?? 858) - 100))
+        .frame(minWidth: 820, idealWidth: 1040, minHeight: 440, idealHeight: 758)
+        .onExitCommand { dismiss() }
         .background(scheme == .dark ? Color(red: 0.114, green: 0.114, blue: 0.122) : Color(nsColor: .windowBackgroundColor))
         .task {
             while !Task.isCancelled {
@@ -96,6 +89,7 @@ struct SettingsView: View {
             Spacer()
             if let replay = store.replayCheckResult {
                 Text(replay.ok ? "Replay verified · \(replay.threads) threads" : "Replay mismatch").font(.caption)
+                    .foregroundStyle(replay.ok ? Color.secondary : .red)
             }
             Menu("Diagnostics") {
                 Button("Verify Replay", systemImage: "checkmark.shield") {
@@ -116,7 +110,7 @@ struct SettingsView: View {
     }
 
     private func providerDetail(_ account: Account) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 9) {
                 BrandMark(name: account.id)
                 Text(account.id).font(.title3.weight(.semibold))
@@ -133,7 +127,8 @@ struct SettingsView: View {
                 Divider()
             }
             ForEach(account.keyNames, id: \.self) { keyName in
-                KeyField(keyName: keyName, label: account.keyNames.count > 1 ? keyName : "API key")
+                KeyField(keyName: keyName, label: account.keyNames.count > 1 ? keyName : "API key",
+                         disconnectOpenCode: account.id == "OpenCode" && keyName == "opencode")
             }
         }
     }
@@ -151,50 +146,42 @@ private struct ProviderList: View {
             Button("Add provider…", action: add)
         }
         .frame(height: 30)
-        ForEach([true, false], id: \.self) { connected in
-            let accounts = store.accounts.filter { $0.connected == connected }
-            if !accounts.isEmpty {
-                HStack(spacing: 0) {
-                    Text(connected ? "Connected" : "Available").frame(width: 175, alignment: .leading)
-                    Text("Access").frame(width: 170, alignment: .leading)
-                    Text(connected ? "Remaining" : "Status")
-                }
-                .font(.callout).foregroundStyle(.secondary)
-                .frame(height: 48)
-                ForEach(accounts) { account in
-                    Divider()
-                    Button { select(account.id) } label: {
-                        HStack(spacing: 0) {
-                            HStack(spacing: 9) {
-                                BrandMark(name: account.id)
-                                Text(account.id).fontWeight(.medium).lineLimit(2)
-                            }
-                            .frame(width: 175, alignment: .leading)
-                            VStack(spacing: 4) {
-                                ForEach(account.plans) { plan in access(plan) }
-                            }
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                                .frame(width: 30, alignment: .trailing)
-                        }
-                        .padding(.vertical, 14)
-                        .frame(minHeight: 66)
-                        .contentShape(Rectangle())
+        .padding(.bottom, 8)
+        ForEach(store.accounts) { account in
+            Button { select(account.id) } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 9) {
+                        BrandMark(name: account.id)
+                        Text(account.id).fontWeight(.semibold)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .frame(minHeight: 34)
+                    ForEach(account.plans) { plan in
+                        access(plan).padding(.leading, 25)
+                    }
                 }
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityHint("Show \(account.id) settings")
+            Divider()
         }
     }
 
     private func access(_ plan: AccountPlan) -> some View {
         let meters = store.meters(forPlan: plan.id)
         return HStack(spacing: 0) {
-            Text(plan.title).frame(width: 170, alignment: .leading)
-            if plan.ready {
+            Text(plan.accessTitle).frame(width: 150, alignment: .leading)
+            if plan.ready && plan.local && meters.isEmpty {
+                Spacer()
+                Text("Running").foregroundStyle(.secondary)
+            } else if plan.ready {
                 let style = PlanStyle(plan.title)
                 if meters.isEmpty {
                     RemainingBar(meter: nil, color: style.color)
-                    Text("Not reported").foregroundStyle(.secondary).frame(width: 150, alignment: .trailing)
+                    Text("Usage not reported").foregroundStyle(.secondary).frame(width: 150, alignment: .trailing)
                 } else {
                     VStack(spacing: 5) {
                         ForEach(meters, id: \.id) { meter in
@@ -208,12 +195,22 @@ private struct ProviderList: View {
                 }
             } else {
                 Spacer()
-                Text(plan.oauth ? "Sign in" : plan.local ? "Not reachable" : "Key needed")
+                Text(plan.oauth ? "Not signed in" : plan.local ? "Not reachable" : "Key needed")
                     .foregroundStyle(.secondary)
             }
         }
         .font(.callout)
-        .frame(minHeight: 30)
+        .frame(minHeight: 32)
+    }
+}
+
+private extension AccountPlan {
+    var accessTitle: String {
+        if local { return "Local inference" }
+        if oauth { return "ChatGPT" }
+        if title.hasPrefix("OpenAI API key") { return String(title.dropFirst("OpenAI ".count)) }
+        if title.hasPrefix("OpenCode ") { return String(title.dropFirst("OpenCode ".count)) }
+        return keyed ? "API key" : "Endpoint"
     }
 }
 
@@ -234,7 +231,7 @@ private struct PlanRow: View {
                         Text(plan.providers.first?.url ?? "").font(.caption.monospaced()).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
                     } else {
-                        Text(plan.title).fontWeight(.medium)
+                        Text(plan.accessTitle).fontWeight(.medium)
                     }
                     Spacer()
                     if !plan.ready {
@@ -327,10 +324,12 @@ private struct KeyField: View {
     @Environment(AppStore.self) private var store
     let keyName: String
     let label: String
+    let disconnectOpenCode: Bool
     @State private var input = ""
     @State private var isSet = false
     @State private var replacing = false
     @State private var saving = false
+    @State private var confirmingDisconnect = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -340,15 +339,9 @@ private struct KeyField: View {
                 Spacer()
                 Text("Saved").font(.caption).foregroundStyle(.secondary)
                 Button("Replace…") { replacing = true }.controlSize(.small)
-                Button("Remove") {
-                    saving = true
-                    Task {
-                        await store.setKey(keyName: keyName, key: "")
-                        isSet = store.hasKey(keyName)
-                        saving = false
-                    }
+                if !disconnectOpenCode {
+                    Button("Remove", action: remove).controlSize(.small)
                 }
-                .controlSize(.small)
             } else {
                 SecureField(label, text: $input, prompt: Text("Paste \(label)"))
                     .labelsHidden()
@@ -368,6 +361,28 @@ private struct KeyField: View {
         }
         .disabled(saving)
         .onAppear { isSet = store.hasKey(keyName) }
+        if disconnectOpenCode && isSet && !replacing {
+            Divider()
+            Button("Disconnect OpenCode…", role: .destructive) { confirmingDisconnect = true }
+                .buttonStyle(.plain)
+                .foregroundStyle(.red)
+                .disabled(saving)
+                .alert("Disconnect OpenCode?", isPresented: $confirmingDisconnect) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Disconnect", role: .destructive, action: remove)
+                } message: {
+                    Text("Removes the saved OpenCode key from Arity on this Mac. Zen, Go and any other endpoints using this key will need it again. This won’t revoke the key or cancel a subscription.")
+                }
+        }
+    }
+
+    private func remove() {
+        saving = true
+        Task {
+            await store.setKey(keyName: keyName, key: "")
+            isSet = store.hasKey(keyName)
+            saving = false
+        }
     }
 
     private func save() {

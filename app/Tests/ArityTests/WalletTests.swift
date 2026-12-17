@@ -4,6 +4,42 @@ import Testing
 @testable import Arity
 
 @MainActor
+@Test func typeToSearchLeavesShortcutsAndNavigationAlone() {
+    #expect(CatalogSearch.startsSearch("g", modifiers: []))
+    #expect(CatalogSearch.startsSearch("G", modifiers: [.shift]))
+    #expect(CatalogSearch.startsSearch("4", modifiers: [.numericPad]))
+    #expect(CatalogSearch.startsSearch("模", modifiers: []))
+    #expect(CatalogSearch.startsSearch("", modifiers: [.option]))
+    #expect(!CatalogSearch.startsSearch("f", modifiers: [.command]))
+    #expect(!CatalogSearch.startsSearch("p", modifiers: [.control]))
+    #expect(!CatalogSearch.startsSearch("\u{F701}", modifiers: [.function]))
+    for key in ["", " ", "\r", "\t", "\u{1b}", "\u{7f}", "\u{F702}"] {
+        #expect(!CatalogSearch.startsSearch(key, modifiers: []))
+    }
+}
+
+@MainActor
+@Test func disconnectOpenCodeRemovesOnlyTheSharedLocalKey() async throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    try client.setKey(keyName: "opencode", key: "fixture")
+    try client.setKey(keyName: "openai", key: "fixture")
+    store.providers = try client.listProviders()
+    let before = try #require(store.accounts.first { $0.id == "OpenCode" })
+    #expect(before.plans.count == 2 && before.plans.allSatisfy(\.ready))
+    let order = try client.routePreferences()
+    let removed = await store.setKey(keyName: "opencode", key: "")
+    #expect(removed)
+    let after = try #require(store.accounts.first { $0.id == "OpenCode" })
+    #expect(!after.connected && after.plans.map(\.id) == before.plans.map(\.id))
+    #expect(!client.hasKey(keyName: "opencode"))
+    #expect(client.hasKey(keyName: "openai"))
+    #expect(try client.routePreferences() == order)
+}
+
+@MainActor
 @Test func catalogMovePersistsOnlyForItsModel() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

@@ -50,6 +50,7 @@ struct RouteOrderList: View {
     @GestureState private var dragging: String?
     @FocusState private var focusedHandle: String?
     @State private var bounds: [String: CGRect] = [:]
+    @State private var details: String?
 
     private var routes: [UiPlanRoute] { store.routes(for: model) }
 
@@ -59,7 +60,7 @@ struct RouteOrderList: View {
                 Text("Plan priority").fontWeight(.medium).frame(width: 318, alignment: .leading)
                 Text("Remaining").font(.callout).foregroundStyle(.secondary)
             }
-            .padding(.top, 16).frame(height: 60)
+            .padding(.top, 12).frame(height: 52)
             ForEach(dragOrder ?? routes) { route in
                 Divider()
                 row(route).id(route.modelId + "/" + route.id)
@@ -82,13 +83,19 @@ struct RouteOrderList: View {
             }
             BrandMark(name: route.account)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).fontWeight(.medium)
-                Text(route.ready ? route.allowance : store.blocker(route))
-                    .font(.caption).foregroundStyle(.secondary)
-                if route.endpoints.count > 1 {
-                    WirePicker(route: route, routes: routes)
+                Text(title).font(.body.weight(.medium)).foregroundStyle(Color.primary)
+                if !enabled {
+                    Text("Off")
+                } else if !route.ready {
+                    Text(store.blocker(route))
+                } else if route.meters.count == 1, let meter = route.meters.first {
+                    Text(meter.source == "arity" ? "Daily tokens" : meter.label)
+                } else if route.meters.isEmpty {
+                    Text(route.allowance)
                 }
             }
+            .font(.callout)
+            .foregroundStyle(.secondary)
             .frame(width: 254, alignment: .leading)
             if route.meters.isEmpty {
                 let style = PlanStyle(route.title)
@@ -96,25 +103,58 @@ struct RouteOrderList: View {
                 Spacer(minLength: 0)
                 Text("Not reported").font(.callout).foregroundStyle(.secondary)
             } else {
-                MeterList(meters: route.meters, style: PlanStyle(route.title), compact: true)
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: 6) {
+                    ForEach(route.meters, id: \.id) { meter in
+                        HStack {
+                            let style = PlanStyle(title)
+                            RemainingBar(meter: meter, color: style.color).frame(maxWidth: style.width)
+                            Spacer(minLength: 0)
+                            if route.meters.count > 1 { Text(meter.label).foregroundStyle(.secondary) }
+                            Text(meter.remainingText).monospacedDigit().fixedSize()
+                        }
+                    }
+                }
+                .font(.callout)
             }
-            Toggle("Use \(title) for \(route.modelId)", isOn: Binding(get: { enabled }, set: { on in
-                guard enabled != on else { return }
-                var ordered = routes.filter { $0.id != route.id }
-                let index = on ? ordered.firstIndex { !$0.enabled } ?? ordered.endIndex : ordered.endIndex
-                ordered.insert(route, at: index)
-                store.saveRoutes(ordered, toggled: route)
-            }))
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .labelsHidden()
+            Button { details = route.id } label: {
+                Image(systemName: "info.circle").foregroundStyle(.secondary).frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(title) details and settings")
+            .popover(isPresented: Binding(get: { details == route.id }, set: { if !$0 { details = nil } })) {
+                routeDetails(route)
+            }
         }
-        .padding(.vertical, 14)
-        .frame(minHeight: 80)
+        .padding(.vertical, 10)
+        .frame(minHeight: 70)
         .background(dragging == route.id ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
         .opacity(enabled ? 1 : 0.6)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bounds[route.id] = $0 }
+    }
+
+    private func routeDetails(_ route: UiPlanRoute) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("Use \(route.title) for \(model)", isOn: Binding(get: { route.enabled }, set: { on in
+                guard route.enabled != on else { return }
+                var ordered = routes.filter { $0.id != route.id }
+                let index = on ? ordered.firstIndex { !$0.enabled } ?? ordered.endIndex : ordered.endIndex
+                ordered.insert(route, at: index)
+                details = nil
+                store.saveRoutes(ordered, toggled: route)
+            }))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            Text(route.allowance).font(.callout).foregroundStyle(.secondary)
+            if route.endpoints.count > 1 {
+                WirePicker(route: route, routes: routes)
+            }
+            if !route.meters.isEmpty {
+                Divider()
+                MeterList(meters: route.meters, style: PlanStyle(route.title))
+            }
+        }
+        .frame(width: 310, alignment: .leading)
+        .padding(16)
     }
 
     private func handle(_ route: UiPlanRoute, in group: [UiPlanRoute], title: String) -> some View {
