@@ -3,6 +3,14 @@ import Foundation
 
 extension UiProviderConfig: Identifiable {
     public var id: String { name }
+    var builtin: Bool {
+        ["mlx", "openai", "openai-chat", "codex", "nous", "opencode", "opencode-go"].contains(name)
+    }
+}
+
+enum PlanKind {
+    case subscription
+    case apiKey
 }
 
 /// One credential at one endpoint inside an account, possibly reached over several wire providers.
@@ -15,22 +23,77 @@ struct AccountPlan: Identifiable, Equatable {
     var oauth: Bool { providers.contains { $0.name == "codex" } }
     var local: Bool { providers.contains(where: \.local) }
     var keyed: Bool { providers.contains(where: \.needsKey) }
+
+    var kind: PlanKind? {
+        if oauth || (providers.first?.account == "OpenCode" && title == "OpenCode Go") {
+            return .subscription
+        }
+        return keyed ? .apiKey : nil
+    }
+
+    var openAITitle: String {
+        oauth ? "ChatGPT" : title.replacingOccurrences(of: "OpenAI API key", with: "OpenAI API", options: .anchored)
+    }
+
+    var accessTitle: String {
+        if local { return "Local inference" }
+        if oauth { return "ChatGPT" }
+        if !providers.contains(where: \.builtin), let provider = providers.first,
+           Account.builtin.contains(provider.account) {
+            let label = title.hasPrefix("OpenCode ") ? String(title.dropFirst("OpenCode ".count)) : "API"
+            return "\(label) · \(provider.name)"
+        }
+        if title.hasPrefix("OpenAI API key") { return String(openAITitle.dropFirst("OpenAI ".count)) }
+        if title.hasPrefix("OpenCode ") { return String(title.dropFirst("OpenCode ".count)) }
+        return keyed ? "API key" : "Endpoint"
+    }
+
+    var keyName: String? { providers.first(where: \.needsKey)?.keyName }
+
+    func setupTitle(among choices: [AccountPlan]) -> String {
+        guard let kind else { return accessTitle }
+        let label = kind == .subscription ? "Subscription" : "API"
+        guard choices.contains(where: { $0.id != id && $0.kind == kind }) else { return label }
+        return "\(label) · \(providers.first?.name ?? title)"
+    }
 }
 
-/// What Settings lists on the left: OpenAI, This Mac, OpenCode, Nous, then custom endpoints.
 struct Account: Identifiable, Equatable {
     static let builtin = ["OpenAI", "This Mac", "OpenCode", "Nous"]
+
+    static func displayName(for id: String) -> String {
+        id == "This Mac" ? "Local server" : id
+    }
+
+    var displayName: String { Self.displayName(for: id) }
 
     let id: String
     let plans: [AccountPlan]
 
     var connected: Bool { plans.contains(where: \.ready) }
     var custom: Bool { !Self.builtin.contains(id) }
+    var displayPlans: [AccountPlan] {
+        id == "OpenAI" ? OpenAISection.allCases.flatMap { plans(in: $0) } : plans
+    }
     /// Keys the account's plans share; OpenCode's Zen and Go plans use one key.
     var keyNames: [String] {
         var seen = Set<String>()
         return plans.flatMap(\.providers).filter(\.needsKey).map(\.keyName).filter { seen.insert($0).inserted }
     }
+
+    func keyLabel(_ key: String) -> String {
+        return keyNames.count > 1 ? key : "API key"
+    }
+
+    func plans(in section: OpenAISection) -> [AccountPlan] {
+        guard id == "OpenAI" else { return [] }
+        return plans.filter { $0.oauth == (section == .chatGPT) }
+    }
+}
+
+enum OpenAISection: String, CaseIterable {
+    case api = "API"
+    case chatGPT = "ChatGPT"
 }
 
 /// Where an account stands for one model: its place among enabled routes, opted out, or absent.
@@ -41,6 +104,57 @@ enum AccountRank: Equatable {
 }
 
 extension AppStore {
+    var configuredAccounts: [Account] {
+        let reported = Set(rateLimits.map(\.provider))
+        let configured = Set(allowanceSettings.filter { !$0.value.isEmpty }.map(\.account))
+        return accounts.compactMap { account in
+            let visible = account.displayPlans.filter { plan in
+                if account.custom || configured.contains(plan.id) || seenReadyPlans.contains(plan.id) {
+                    return true
+                }
+                return plan.providers.contains { provider in
+                    reported.contains(provider.name) || !provider.builtin
+                        || (provider.name == "mlx" && provider.url != "http://127.0.0.1:8080/v1")
+                }
+            }
+            return visible.isEmpty ? nil : Account(id: account.id, plans: visible)
+        }
+    }
+
+    func coveredModels(for plan: AccountPlan, excludingPools pools: Set<String> = []) -> [UiModelRoutes] {
+        let listed = Set(pools.flatMap { models(inPool: $0, planId: plan.id) })
+        return routeCatalog.filter { model in
+            !listed.contains(model.modelId) && model.routes.contains { $0.planId == plan.id }
+        }
+    }
+
+    func models(inPool pool: String, planId: String) -> [String] {
+        let eligible = routeCatalog.compactMap { model in
+            model.routes.contains { $0.planId == planId && $0.complimentaryPool == pool } ? model.modelId : nil
+        }
+        guard let order = poolDisplayOrders.first(where: { $0.planId == planId && $0.pool == pool }) else {
+            return eligible
+        }
+        let available = Set(eligible)
+        let saved = Set(order.models)
+        return order.models.filter(available.contains) + eligible.filter { !saved.contains($0) }
+    }
+
+    func savePoolOrder(_ models: [String], pool: String, planId: String) {
+        let current = self.models(inPool: pool, planId: planId)
+        guard let client, current != models, current.count == models.count, Set(current) == Set(models) else { return }
+        let order = PoolDisplayOrder(planId: planId, pool: pool, models: models)
+        do {
+            try client.setPoolDisplayOrder(order: order, requestId: UUID().uuidString)
+            poolDisplayOrders = try client.poolDisplayOrders()
+            routeSaveError = nil
+        } catch { routeSaveError = error.localizedDescription }
+    }
+
+    func planKind(for route: UiPlanRoute) -> PlanKind? {
+        accounts.first { $0.id == route.account }?.plans.first { $0.id == route.planId }?.kind
+    }
+
     var accounts: [Account] {
         var names: [String] = []
         var plans: [String: [AccountPlan]] = [:]
@@ -90,12 +204,12 @@ extension AppStore {
             return entry.routes.isEmpty ? "No routes" : "All routes off"
         }
         let reason = blocker(route)
-        return reason == "Not reachable" ? "\(route.account) not reachable" : reason
+        return reason == "Not reachable" ? "\(Account.displayName(for: route.account)) not reachable" : reason
     }
 
     /// "ChatGPT", "ChatGPT → OpenAI API key", or "ChatGPT +2" for the enabled routes in order.
     func routeSummary(_ entry: UiModelRoutes) -> String {
-        let titles = entry.routes.filter(\.enabled).map(\.title)
+        let titles = entry.routes.filter(\.enabled).map(\.displayTitle)
         switch titles.count {
         case 0: return "Off"
         case 1: return titles[0]

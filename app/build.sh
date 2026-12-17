@@ -46,6 +46,7 @@ cp "$BIN_DIR/Arity" "$APP/Contents/MacOS/Arity"
 cp "$LIB/arity" "$APP/Contents/MacOS/arity-worker"
 chmod +x "$APP/Contents/MacOS/Arity" "$APP/Contents/MacOS/arity-worker"
 cp "$ICON_OUT/Assets.car" "$ICON_OUT/$ICON_NAME.icns" "$APP/Contents/Resources/"
+rsync -a --delete app/Design/Marks/ "$APP/Contents/Resources/Marks/"
 cp app/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Merge $ICON_OUT/Info.plist" "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP/Contents/MacOS/arity-worker" 2>/dev/null
