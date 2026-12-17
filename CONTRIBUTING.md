@@ -4,7 +4,7 @@ Arity is developed in small, SemVer-tagged increments (see the [roadmap](README.
 
 ## Prerequisites
 
-- **macOS 14+** (macOS 26+ SDK recommended for SwiftUI Liquid Glass work in `0.0.5`+)
+- **macOS 15+**
 - **Rust** (`edition = "2024"`, `cargo`, `clippy`)
 - **Xcode / Swift toolchain** (`xcodebuild`, `xcrun actool`, `swift build`, `hdiutil`)
 
