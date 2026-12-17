@@ -443,7 +443,7 @@ private struct AddPlanSheet: View {
                     Text("Choose a provider").foregroundStyle(.secondary)
                     LazyVGrid(columns: columns, spacing: 10) {
                         ForEach(providers) { provider in
-                            SetupTile(title: provider.displayName) {
+                            SetupTile(title: provider.displayName, wordmark: BrandMark.wordmarks[provider.id]) {
                                 BrandMark(name: provider.id, size: 22)
                             } action: {
                                 providerID = provider.id
@@ -471,7 +471,9 @@ private struct AddPlanSheet: View {
 }
 
 private struct SetupTile<Icon: View>: View {
+    @Environment(\.colorScheme) private var scheme
     let title: String
+    var wordmark: (light: NSImage, dark: NSImage)?
     var manage = false
     @ViewBuilder let icon: () -> Icon
     let action: () -> Void
@@ -482,7 +484,14 @@ private struct SetupTile<Icon: View>: View {
         Button(action: action) {
             VStack(spacing: 8) {
                 icon().frame(width: 22, height: 22).accessibilityHidden(true)
-                Text(title).fontWeight(.medium)
+                if let wordmark {
+                    Image(nsImage: scheme == .dark ? wordmark.dark : wordmark.light)
+                        .renderingMode(.original).resizable().scaledToFit()
+                        .frame(height: title == "Nous" ? 13 : 14)
+                        .accessibilityHidden(true)
+                } else {
+                    Text(title).fontWeight(.medium)
+                }
                 if manage { Text("Manage").font(.caption).foregroundStyle(.secondary) }
             }
             .frame(maxWidth: .infinity, minHeight: 78)

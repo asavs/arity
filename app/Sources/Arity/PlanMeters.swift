@@ -47,15 +47,18 @@ struct BrandMark: View {
         return NSImage(contentsOf: url)
     }
 
-    private static let marks: [String: (light: NSImage, dark: NSImage)] = {
+    private static let marks = assets(["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"])
+    static let wordmarks = assets(["OpenAI", "OpenCode", "Nous"], suffix: "-text")
+
+    private static func assets(_ names: [String], suffix: String = "") -> [String: (light: NSImage, dark: NSImage)] {
         var images: [String: (NSImage, NSImage)] = [:]
-        for name in ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"] {
-            let asset = name == "Nous" ? "nousresearch" : name.lowercased()
+        for name in names {
+            let asset = (name == "Nous" ? "nousresearch" : name.lowercased()) + suffix
             guard let light = load(asset, theme: "light") else { continue }
-            images[name] = (light, name == "Nous" ? light : load(asset, theme: "dark") ?? light)
+            images[name] = (light, asset == "nousresearch" ? light : load(asset, theme: "dark") ?? light)
         }
         return images
-    }()
+    }
 
     var body: some View {
         Group {

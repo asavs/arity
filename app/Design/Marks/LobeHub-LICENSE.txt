@@ -4,7 +4,8 @@ https://registry.npmjs.org/@lobehub/icons-static-png/-/icons-static-png-2.13.0.t
 
 OpenCode: restored the translucent lower inset from https://opencode.ai/brand
 (opencode-logo-transparent-light.svg and opencode-logo-transparent-dark.svg)
-inside the LobeHub outline. Other marks are unmodified.
+inside the LobeHub outline. The OpenAI, OpenCode and Nous Research -text
+wordmarks have transparent margins trimmed. Other marks are unmodified.
 
 MIT License
 
