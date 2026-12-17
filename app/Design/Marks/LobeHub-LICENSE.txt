@@ -1,6 +1,10 @@
-Provider and model brand marks in light/ and dark/ are unmodified PNGs from
+Provider and model brand marks in light/ and dark/ are PNGs from
 @lobehub/icons-static-png 2.13.0 (https://github.com/lobehub/lobe-icons).
 https://registry.npmjs.org/@lobehub/icons-static-png/-/icons-static-png-2.13.0.tgz
+
+OpenCode: restored the translucent lower inset from https://opencode.ai/brand
+(opencode-logo-transparent-light.svg and opencode-logo-transparent-dark.svg)
+inside the LobeHub outline. Other marks are unmodified.
 
 MIT License
 
