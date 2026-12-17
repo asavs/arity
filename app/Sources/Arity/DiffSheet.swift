@@ -142,7 +142,7 @@ struct DiffSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 720, height: 540)
+        .adaptiveSheetFrame(width: 720, height: 540, minWidth: 520, minHeight: 380)
         .task(id: store.currentDiff?.patch) {
             renderedPatch = Self.highlightDiff(store.currentDiff?.patch ?? "")
         }

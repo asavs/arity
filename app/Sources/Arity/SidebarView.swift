@@ -53,18 +53,33 @@ private struct ThreadSidebarRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
+                    if thread.pendingCount > 0 {
+                        badgePill("\(thread.pendingCount) queued", tint: .secondary)
+                            .accessibilityLabel("\(thread.pendingCount) queued")
+                    }
                     badge
                 }
 
-                Text(captionText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 6) {
+                    Text(captionText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if thread.updatedMs > 0 {
+                        RelativeTimeText(ms: thread.updatedMs)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
             }
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("sidebar-thread-\(thread.id)")
     }
 
     private var captionText: String {

@@ -604,11 +604,83 @@ private struct MarkdownBlocksView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                MarkdownBlockView(block: block, listDepth: listDepth)
+            ForEach(MarkdownIdentity.identified(blocks), id: \.id) { entry in
+                MarkdownBlockView(block: entry.block, listDepth: listDepth)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Content-derived identities so a block keeps its view state (an expanded code
+/// block's "Copied" feedback, a table's edge fades) when an earlier block is
+/// inserted or a later block streams in. Positional `id: \.offset` re-identified
+/// every block after the change.
+private enum MarkdownIdentity {
+    struct Entry {
+        let id: String
+        let block: MarkdownBlock
+    }
+
+    static func identified(_ blocks: [MarkdownBlock]) -> [Entry] {
+        var counts: [String: Int] = [:]
+        return blocks.map { block in
+            let seed = seed(for: block)
+            let occurrence = counts[seed, default: 0]
+            counts[seed] = occurrence + 1
+            return Entry(id: "\(seed)#\(occurrence)", block: block)
+        }
+    }
+
+    private static func seed(for block: MarkdownBlock) -> String {
+        var hasher = Hasher()
+        hash(block, into: &hasher)
+        return String(hasher.finalize(), radix: 16)
+    }
+
+    private static func hash(_ block: MarkdownBlock, into hasher: inout Hasher) {
+        switch block {
+        case let .heading(level, text):
+            hasher.combine(1)
+            hasher.combine(level)
+            hash(text, into: &hasher)
+        case let .paragraph(text):
+            hasher.combine(2)
+            hash(text, into: &hasher)
+        case let .list(ordered, items):
+            hasher.combine(3)
+            hasher.combine(ordered)
+            for item in items {
+                hasher.combine(item.ordinal)
+                hasher.combine(item.checked)
+                for child in item.blocks { hash(child, into: &hasher) }
+            }
+        case let .quote(blocks):
+            hasher.combine(4)
+            for child in blocks { hash(child, into: &hasher) }
+        case let .code(language, code):
+            hasher.combine(5)
+            hasher.combine(language)
+            hasher.combine(code)
+        case let .table(table):
+            hasher.combine(6)
+            for cell in table.header { hash(cell, into: &hasher) }
+            for row in table.rows {
+                for cell in row { hash(cell, into: &hasher) }
+            }
+        case .rule:
+            hasher.combine(7)
+        case let .displayMath(text):
+            hasher.combine(8)
+            hash(text, into: &hasher)
+        case let .displayText(text):
+            hasher.combine(9)
+            hash(text, into: &hasher)
+        }
+    }
+
+    private static func hash(_ text: AttributedString, into hasher: inout Hasher) {
+        hasher.combine(String(text.characters))
     }
 }
 
@@ -753,6 +825,7 @@ private struct MarkdownCodeBlock: View {
     let language: String?
     let code: String
     @State private var copied = false
+    @ScaledMetric(relativeTo: .caption) private var codeFontSize: CGFloat = 13
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -784,7 +857,7 @@ private struct MarkdownCodeBlock: View {
 
             ScrollView(.horizontal) {
                 Text(verbatim: code.isEmpty ? " " : code)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.system(size: codeFontSize, design: .monospaced))
                     .lineSpacing(2)
                     .fixedSize(horizontal: true, vertical: true)
                     .padding(10)
@@ -867,6 +940,7 @@ private struct MarkdownTableView: View {
     /// out as a hint to scroll.
     @State private var moreLeading = false
     @State private var moreTrailing = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -900,7 +974,7 @@ private struct MarkdownTableView: View {
             endPoint: edge == .leading ? .leading : .trailing
         )
         .frame(width: 36)
-        .animation(.easeOut(duration: 0.15), value: visible)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: visible)
     }
 
     private func grid(columnWidths: [CGFloat]?) -> some View {
