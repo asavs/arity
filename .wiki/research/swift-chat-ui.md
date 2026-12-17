@@ -40,7 +40,7 @@ The product pattern to borrow is a persistent thread, a composer with visible co
 
 ## SwiftUI and AppKit choices
 
-- **Transcript:** `NavigationSplitView`, `ScrollView`, and `LazyVStack` with `ScrollPosition` and `onScrollGeometryChange`, plus macOS 26+ Liquid Glass (`.glassEffect()`, `.buttonStyle(.glass)`) on floating chrome controls.
+- **Transcript:** `NavigationSplitView`, `ScrollView`, and `LazyVStack` with `ScrollPosition` and `onScrollGeometryChange`, and a floating Jump-to-Latest control.
 - **Composer:** Vertical `TextField` + `FocusState` (or wrapped `NSTextView` if IME marked-text handling requires it).
 - **Markdown:** Native block parser handling streaming unclosed code fences cleanly alongside selectable text.
 
