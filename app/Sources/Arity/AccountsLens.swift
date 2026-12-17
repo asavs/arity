@@ -29,7 +29,6 @@ struct AccountPlan: Identifiable, Equatable {
     }
 }
 
-/// What Settings lists on the left: OpenAI, This Mac, OpenCode, Nous, then custom endpoints.
 struct Account: Identifiable, Equatable {
     static let builtin = ["OpenAI", "This Mac", "OpenCode", "Nous"]
 
@@ -49,6 +48,26 @@ struct Account: Identifiable, Equatable {
     }
 }
 
+enum ProviderDestination: Identifiable {
+    case account(Account)
+    case openAI(AccountPlan)
+
+    var id: String {
+        switch self {
+        case .account(let account): "account:\(account.id)"
+        case .openAI(let plan): "plan:\(plan.id)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .account(let account): account.id
+        case .openAI(let plan):
+            plan.oauth ? "ChatGPT" : plan.title.replacingOccurrences(of: "OpenAI API key", with: "OpenAI API", options: .anchored)
+        }
+    }
+}
+
 /// Where an account stands for one model: its place among enabled routes, opted out, or absent.
 enum AccountRank: Equatable {
     case rank(Int)
@@ -57,6 +76,14 @@ enum AccountRank: Equatable {
 }
 
 extension AppStore {
+    var providerDestinations: [ProviderDestination] {
+        accounts.flatMap { account -> [ProviderDestination] in
+            guard account.id == "OpenAI" else { return [.account(account)] }
+            let ordered = account.plans.filter(\.oauth) + account.plans.filter { !$0.oauth }
+            return ordered.map(ProviderDestination.openAI)
+        }
+    }
+
     func models(inPool pool: String, planId: String) -> [String] {
         let eligible = routeCatalog.compactMap { model in
             model.routes.contains { $0.planId == planId && $0.complimentaryPool == pool } ? model.modelId : nil

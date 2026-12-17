@@ -19,6 +19,33 @@ import Testing
 }
 
 @MainActor
+@Test func providerDestinationsSeparateOpenAIPlansAndKeepSharedAccounts() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    try client.setKey(keyName: "openai", key: "fixture")
+    try client.upsertProvider(name: "work", url: "https://api.openai.com/v1", wire: "responses",
+                              needsKey: true, keyName: "work", sessionHeader: nil, models: ["gpt-4.1"])
+    store.providers = try client.listProviders()
+    let destinations = store.providerDestinations
+    #expect(!destinations.contains { $0.title == "OpenAI" })
+    #expect(Set(destinations.map(\.id)).count == destinations.count)
+    guard case .openAI(let chat) = destinations.first(where: { $0.title == "ChatGPT" }),
+          case .openAI(let api) = destinations.first(where: { $0.title == "OpenAI API" }),
+          case .openAI(let work) = destinations.first(where: { $0.title == "OpenAI API · work" }),
+          case .account(let openCode) = destinations.first(where: { $0.title == "OpenCode" }) else {
+        Issue.record("Missing plan destinations")
+        return
+    }
+    #expect(chat.oauth && !chat.ready && !chat.keyed)
+    #expect(api.keyed && api.ready && !api.oauth && api.providers.count == 2)
+    #expect(!work.ready && work.id != api.id)
+    #expect(openCode.plans.count == 2 && openCode.keyNames == ["opencode"])
+    #expect(store.routeCatalog.first { $0.modelId == "gpt-4.1" }?.maker == "OpenAI")
+}
+
+@MainActor
 @Test func planIconsDistinguishSubscriptionFromKeyAuthentication() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
