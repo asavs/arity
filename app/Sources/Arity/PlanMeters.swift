@@ -55,7 +55,7 @@ struct BrandMark: View {
         for name in names {
             let asset = (name == "Nous" ? "nousresearch" : name.lowercased()) + suffix
             guard let light = load(asset, theme: "light") else { continue }
-            images[name] = (light, asset == "nousresearch" ? light : load(asset, theme: "dark") ?? light)
+            images[name] = (light, load(asset, theme: "dark") ?? light)
         }
         return images
     }
@@ -65,8 +65,6 @@ struct BrandMark: View {
             if let mark = Self.marks[name] {
                 Image(nsImage: scheme == .dark ? mark.dark : mark.light)
                     .renderingMode(.original).resizable().scaledToFit()
-                    .background(name == "Nous" && scheme == .dark ? Color.white : .clear,
-                                in: RoundedRectangle(cornerRadius: size * 0.16))
             } else if name == "This Mac" {
                 Image(systemName: "desktopcomputer").resizable().scaledToFit()
             } else {
