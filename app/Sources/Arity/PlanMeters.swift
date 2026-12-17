@@ -27,7 +27,7 @@ struct BrandMark: View {
     let name: String
 
     private static let marks = Dictionary(uniqueKeysWithValues:
-        ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI"].compactMap { name -> (String, NSImage)? in
+        ["OpenAI", "OpenCode", "Anthropic", "Google", "Gemini", "xAI", "Nous"].compactMap { name -> (String, NSImage)? in
             guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "Marks"),
                   let image = NSImage(contentsOf: url) else { return nil }
             image.isTemplate = true
@@ -83,7 +83,33 @@ extension UiMeter {
     }
 
     var caption: String {
-        source == "arity" ? "\(label) · \(id.split(separator: ":").last ?? "")" : label
+        guard source == "arity" else { return label }
+        switch id {
+        case "daily:small": return "Small models · daily free tokens"
+        case "daily:standard": return "Standard models · daily free tokens"
+        default: return label
+        }
+    }
+}
+
+struct MeterSummary: View {
+    let meter: UiMeter
+    let color: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(meter.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text(meter.limit == 0 ? meter.remainingText : "\(meter.remainingText) left")
+                    .monospacedDigit().fixedSize()
+            }
+            RemainingBar(meter: meter, color: color)
+        }
+        .font(.caption)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(meter.caption)
+        .accessibilityValue(meter.remainingText)
     }
 }
 
@@ -128,12 +154,7 @@ struct MeterList: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(meters, id: \.id) { meter in
                     VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text(meter.caption)
-                            Spacer()
-                            Text(meter.limit == 0 ? meter.remainingText : "\(meter.remainingText) left").monospacedDigit()
-                        }
-                        RemainingBar(meter: meter, color: style.color)
+                        MeterSummary(meter: meter, color: style.color)
                         if meter.source == "arity" {
                             Text("Counted by Arity")
                                 .help("OpenAI decides which requests qualify.")

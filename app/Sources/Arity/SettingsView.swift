@@ -127,7 +127,7 @@ struct SettingsView: View {
                 Divider()
             }
             ForEach(account.keyNames, id: \.self) { keyName in
-                KeyField(keyName: keyName, label: account.keyNames.count > 1 ? keyName : "API key",
+                KeyField(keyName: keyName, label: account.keyLabel(keyName),
                          disconnectOpenCode: account.id == "OpenCode" && keyName == "opencode")
             }
         }
@@ -183,15 +183,12 @@ private struct ProviderList: View {
                     RemainingBar(meter: nil, color: style.color)
                     Text("Usage not reported").foregroundStyle(.secondary).frame(width: 150, alignment: .trailing)
                 } else {
-                    VStack(spacing: 5) {
+                    VStack(spacing: 10) {
                         ForEach(meters, id: \.id) { meter in
-                            HStack(spacing: 0) {
-                                RemainingBar(meter: meter, color: style.color)
-                                Text(meter.remainingText).monospacedDigit().frame(width: 150, alignment: .trailing)
-                            }
-                            .help(meter.caption)
+                            MeterSummary(meter: meter, color: style.color)
                         }
                     }
+                    .padding(.vertical, 6)
                 }
             } else {
                 Spacer()
@@ -233,6 +230,10 @@ private struct PlanRow: View {
                             .lineLimit(1).truncationMode(.middle)
                     } else {
                         PlanName(title: plan.accessTitle, kind: plan.kind).fontWeight(.medium)
+                        if account.id == "OpenCode" {
+                            Text(plan.kind == .subscription ? "Subscription" : "API credits")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                     if !plan.ready {
@@ -344,7 +345,10 @@ private struct KeyField: View {
                     Button("Remove", action: remove).controlSize(.small)
                 }
             } else {
-                SecureField(label, text: $input, prompt: Text("Paste \(label)"))
+                if disconnectOpenCode {
+                    Text(label).font(.callout)
+                }
+                SecureField(label, text: $input, prompt: Text(disconnectOpenCode ? "Paste key" : "Paste \(label)"))
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(save)

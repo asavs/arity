@@ -49,6 +49,8 @@ struct RouteOrderList: View {
     @State private var dragOrder: [UiPlanRoute]?
     @GestureState private var dragging: String?
     @FocusState private var focusedHandle: String?
+    @State private var hoveredRow: String?
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var bounds: [String: CGRect] = [:]
     @State private var details: String?
 
@@ -90,7 +92,7 @@ struct RouteOrderList: View {
                 } else if !route.ready {
                     Text(store.blocker(route))
                 } else if route.meters.count == 1, let meter = route.meters.first {
-                    Text(meter.source == "arity" ? "Daily tokens" : meter.label)
+                    Text(meter.caption)
                 } else if route.meters.isEmpty {
                     Text(route.allowance)
                 }
@@ -110,7 +112,7 @@ struct RouteOrderList: View {
                             let style = PlanStyle(title)
                             RemainingBar(meter: meter, color: style.color).frame(maxWidth: style.width)
                             Spacer(minLength: 0)
-                            if route.meters.count > 1 { Text(meter.label).foregroundStyle(.secondary) }
+                            if route.meters.count > 1 { Text(meter.caption).foregroundStyle(.secondary) }
                             Text(meter.remainingText).monospacedDigit().fixedSize()
                         }
                     }
@@ -130,6 +132,10 @@ struct RouteOrderList: View {
         .frame(minHeight: 70)
         .background(dragging == route.id ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
         .opacity(enabled ? 1 : 0.6)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { hoveredRow = route.id } else if hoveredRow == route.id { hoveredRow = nil }
+        }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bounds[route.id] = $0 }
     }
 
@@ -160,6 +166,7 @@ struct RouteOrderList: View {
 
     private func handle(_ route: UiPlanRoute, in group: [UiPlanRoute], title: String) -> some View {
         let enabled = route.enabled
+        let active = hoveredRow == route.id || focusedHandle == route.id || dragging == route.id
         return VStack(spacing: 2) {
             ForEach(0..<3) { _ in
                 HStack(spacing: 2) {
@@ -168,6 +175,7 @@ struct RouteOrderList: View {
             }
         }
         .foregroundStyle(.secondary)
+        .opacity(active || contrast == .increased ? 1 : 0.32)
         .frame(width: 24, height: 32)
         .contentShape(Rectangle())
         .focusable()

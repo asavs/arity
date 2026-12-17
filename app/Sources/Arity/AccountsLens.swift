@@ -43,6 +43,16 @@ struct Account: Identifiable, Equatable {
         var seen = Set<String>()
         return plans.flatMap(\.providers).filter(\.needsKey).map(\.keyName).filter { seen.insert($0).inserted }
     }
+
+    func keyLabel(_ key: String) -> String {
+        let sharing = plans.filter { plan in
+            plan.providers.contains { $0.needsKey && $0.keyName == key }
+        }
+        if id == "OpenCode", Set(sharing.map(\.title)) == ["OpenCode Zen", "OpenCode Go"] {
+            return "Shared API key for Zen and Go"
+        }
+        return keyNames.count > 1 ? key : "API key"
+    }
 }
 
 /// Where an account stands for one model: its place among enabled routes, opted out, or absent.

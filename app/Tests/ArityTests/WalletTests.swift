@@ -49,6 +49,27 @@ import Testing
 }
 
 @MainActor
+@Test func walletIdentifiesDailyPoolsAndSharedCredentials() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    store.providers = try client.listProviders()
+    let openAI = try #require(store.accounts.first { $0.id == "OpenAI" })
+    let api = try #require(openAI.plans.first { $0.keyed })
+    store.setAllowance(planId: api.id, scope: "daily-tier", value: "lower")
+    let meters = store.meters(forPlan: api.id)
+    let small = try #require(meters.first { $0.id == "daily:small" })
+    let standard = try #require(meters.first { $0.id == "daily:standard" })
+    #expect(small.limit == 2_500_000 && small.caption == "Small models · daily free tokens")
+    #expect(standard.limit == 250_000 && standard.caption == "Standard models · daily free tokens")
+    let openCode = try #require(store.accounts.first { $0.id == "OpenCode" })
+    #expect(openCode.keyNames == ["opencode"])
+    #expect(openCode.keyLabel("opencode") == "Shared API key for Zen and Go")
+    #expect(openAI.keyLabel("openai") == "API key")
+}
+
+@MainActor
 @Test func disconnectOpenCodeRemovesOnlyTheSharedLocalKey() async throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
