@@ -162,7 +162,7 @@ struct SettingsView: View {
             }
             .padding(14)
         }
-        .frame(width: 580, height: 600)
+        .adaptiveSheetFrame(width: 580, height: 600, minWidth: 460, minHeight: 400)
         .sheet(isPresented: $showAddProvider) {
             UpsertProviderSheet()
                 .environment(store)
@@ -328,6 +328,6 @@ private struct UpsertProviderSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 480, height: 390)
+        .adaptiveSheetFrame(width: 480, height: 390, minWidth: 420, minHeight: 320)
     }
 }

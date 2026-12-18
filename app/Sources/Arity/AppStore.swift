@@ -9,10 +9,12 @@ final class AppStore {
     var initError: String?
 
     var threads: [UiThreadSummary] = []
+    var selectedEntryId: Int64?
     var selectedThreadId: String? {
         didSet {
             if selectedThreadId != oldValue {
                 selectedDetail = nil
+                selectedEntryId = nil
                 currentDiff = nil
                 diffError = nil
                 applyMessage = nil
@@ -45,6 +47,7 @@ final class AppStore {
     var showNewThreadSheet = false
     var showSettingsSheet = false
     var showDiffSheet = false
+    var openSettingsAfterNewThread = false
 
     var currentDiff: UiWorkspaceDiff?
     var diffLoading = false
@@ -55,6 +58,8 @@ final class AppStore {
     var errorBanner: String?
     var statusBanner: String?
 
+    private let fallbackDataDir: String
+    private var statusDismissTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
     private var lastIntentDate: Date = .distantPast
     private var started = false
@@ -63,6 +68,7 @@ final class AppStore {
         let env = ProcessInfo.processInfo.environment
         let dataDir = Self.parseArg("--data-dir") ?? env["ARITY_HOME"]
         let workerBin = Self.parseArg("--worker-bin") ?? env["ARITY_WORKER_BIN"]
+        self.fallbackDataDir = Self.resolveDataDir(dataDir)
         do {
             let c = try ArityClient(dataDir: dataDir, workerBin: workerBin)
             self.client = c
@@ -70,8 +76,17 @@ final class AppStore {
         } catch {
             self.client = nil
             self.initError = error.localizedDescription
-            self.errorBanner = "Failed to initialize Arity client: \(error.localizedDescription)"
         }
+    }
+
+    private static func resolveDataDir(_ raw: String?) -> String {
+        if let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        if let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty {
+            return URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/Arity").path
+        }
+        return ""
     }
 
     private static func parseArg(_ flag: String) -> String? {
@@ -88,7 +103,55 @@ final class AppStore {
     }
 
     var dataDirPath: String {
-        client?.dataDir() ?? ""
+        client?.dataDir() ?? fallbackDataDir
+    }
+
+    var canStopSelectedThread: Bool {
+        selectedSummary?.isRunning ?? false
+    }
+
+    var canResumeSelectedThread: Bool {
+        guard let summary = selectedSummary, !summary.isRunning, summary.status != "applied" else { return false }
+        return selectedDetail?.needsWork ?? false
+    }
+
+    var canForkSelectedEntry: Bool {
+        selectedEntryId != nil
+    }
+
+    func selectEntry(_ entryId: Int64?) {
+        guard let entryId else { return }
+        guard (selectedDetail?.items ?? []).contains(where: { selectableEntryId($0) == entryId }) else { return }
+        selectedEntryId = entryId
+    }
+
+    func dismissBanners() {
+        errorBanner = nil
+        clearStatusBanner()
+    }
+
+    func dismissStatusBanner() {
+        clearStatusBanner()
+    }
+
+    private func clearStatusBanner() {
+        statusDismissTask?.cancel()
+        statusDismissTask = nil
+        statusBanner = nil
+    }
+
+    private func showStatus(_ message: String) {
+        statusDismissTask?.cancel()
+        statusBanner = message
+        let shown = message
+        statusDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.statusBanner == shown else { return }
+                self.statusBanner = nil
+            }
+        }
     }
 
     var selectedSummary: UiThreadSummary? {
@@ -210,6 +273,10 @@ final class AppStore {
                 if let pending = self.selectedModelOverride[tid], pending == detail.summary.model {
                     self.selectedModelOverride[tid] = nil
                 }
+                if let selected = self.selectedEntryId,
+                   !detail.items.contains(where: { selectableEntryId($0) == selected }) {
+                    self.selectedEntryId = nil
+                }
             }
         }
     }
@@ -235,6 +302,19 @@ final class AppStore {
         errorBanner = nil
         showSettingsSheet = true
         Task { await refreshSettingsData() }
+    }
+
+    func openSettingsFromNewThreadSheet() {
+        openSettingsAfterNewThread = true
+        showNewThreadSheet = false
+    }
+
+    func newThreadSheetDismissed() {
+        guard openSettingsAfterNewThread else { return }
+        openSettingsAfterNewThread = false
+        Task { @MainActor in
+            openSettings()
+        }
     }
 
     func openDiffSheet() {
@@ -370,11 +450,16 @@ final class AppStore {
                 await self.pollOnce()
                 self.selectedThreadId = forkedId
                 await self.refreshSelectedDetail(threadId: forkedId)
-                self.statusBanner = "Forked into \(forkedId) at entry #\(fromEntryId)"
+                self.showStatus("Forked into \(forkedId) at entry #\(fromEntryId)")
             } catch {
                 self.errorBanner = error.localizedDescription
             }
         }
+    }
+
+    func forkSelectedEntry() {
+        guard let entryId = selectedEntryId else { return }
+        forkThread(fromEntryId: entryId)
     }
 
     // MARK: - Workspace Diff & Apply
@@ -406,7 +491,7 @@ final class AppStore {
                 try client.applyThread(threadId: threadId, requestId: nil)
             }.value
             self.applyMessage = res.summary
-            self.statusBanner = res.summary
+            self.showStatus(res.summary)
             await self.pollOnce()
         } catch {
             self.diffError = error.localizedDescription
@@ -563,8 +648,42 @@ func folderDisplayName(_ path: String?) -> String? {
     return URL(fileURLWithPath: path).lastPathComponent
 }
 
-func relativeTimestamp(_ ms: Int64) -> String {
+extension UiTranscriptItem {
+    var transcriptId: String {
+        switch self {
+        case let .userMessage(entryId, _, _, queued, _, _):
+            return queued ? "queued-\(entryId)" : "entry-\(entryId)"
+        case let .assistantMessage(entryId, _, _, _, _, _, _, _, _):
+            return "entry-\(entryId)"
+        case let .toolStep(tool, _):
+            return "tool-\(tool.callId)-\(tool.callEntryId)"
+        case let .notice(entryId, _, _, _):
+            return "notice-\(entryId)"
+        }
+    }
+}
+
+func selectableEntryId(_ item: UiTranscriptItem) -> Int64? {
+    switch item {
+    case let .userMessage(entryId, _, _, queued, _, _):
+        return queued ? nil : entryId
+    case let .assistantMessage(entryId, _, _, _, _, _, _, _, _):
+        return entryId
+    case let .toolStep(tool, _):
+        return tool.resultEntryId
+    case .notice:
+        return nil
+    }
+}
+
+func relativeTimestamp(_ ms: Int64, relativeTo now: Date? = nil) -> String {
     guard ms > 0 else { return "" }
     let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    if let now {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        formatter.dateTimeStyle = .named
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
     return date.formatted(.relative(presentation: .named))
 }

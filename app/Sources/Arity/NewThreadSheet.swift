@@ -18,6 +18,11 @@ struct NewThreadSheet: View {
         return custom.isEmpty ? selectedModel : custom
     }
 
+    private var groupedModels: [(provider: String, options: [UiModelOption])] {
+        let grouped = Dictionary(grouping: store.models, by: \.provider)
+        return grouped.keys.sorted().map { (provider: $0, options: grouped[$0] ?? []) }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("New Thread")
@@ -28,13 +33,21 @@ struct NewThreadSheet: View {
                     TextField("Auto (e.g. chat-1)", text: $threadName)
                         .accessibilityLabel("Thread Name")
 
-                    Picker("Model", selection: $selectedModel) {
-                        ForEach(store.models, id: \.spec) { option in
-                            Text("\(shortModelName(option.spec))\(option.ready ? "" : " (key needed)")")
-                                .tag(option.spec)
+                    if store.models.isEmpty {
+                        emptyModelsHint
+                    } else {
+                        Picker("Model", selection: $selectedModel) {
+                            ForEach(groupedModels, id: \.provider) { group in
+                                Section(group.provider) {
+                                    ForEach(group.options, id: \.spec) { option in
+                                        Text("\(shortModelName(option.spec))\(option.ready ? "" : " (key needed)")")
+                                            .tag(option.spec)
+                                    }
+                                }
+                            }
                         }
+                        .accessibilityLabel("New Thread Model")
                     }
-                    .accessibilityLabel("New Thread Model")
 
                     TextField("Custom model spec (optional, e.g. provider:model)", text: $customModel)
                         .accessibilityLabel("Custom Model")
@@ -90,12 +103,36 @@ struct NewThreadSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 520, height: 460)
+        .adaptiveSheetFrame(width: 520, height: 460, minWidth: 440, minHeight: 360)
         .onAppear {
-            if selectedModel.isEmpty {
+            if selectedModel.isEmpty, !store.models.isEmpty {
                 selectedModel = store.defaultModelSpec
             }
         }
+    }
+
+    private var emptyModelsHint: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "info.circle")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("No models available")
+                    .font(.callout.weight(.medium))
+                Text("Configure a provider first, or enter a custom model spec below.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Open Settings…") {
+                    store.openSettingsFromNewThreadSheet()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                .accessibilityLabel("Open Settings")
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("new-thread-empty-models-hint")
     }
 
     private func chooseFolder() {

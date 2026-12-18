@@ -13,7 +13,10 @@ private extension View {
 struct ThreadView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composerFocused: Bool
+    @State private var showApplyConfirmation = false
+    @ScaledMetric(relativeTo: .body) private var composerFontSize: CGFloat = 15
 
     private var summary: UiThreadSummary? { store.selectedSummary }
     private var detail: UiThreadDetail? { store.selectedDetail }
@@ -26,19 +29,33 @@ struct ThreadView: View {
             Divider()
 
             if let banner = store.errorBanner {
-                alertBanner(text: banner, icon: "exclamationmark.triangle.fill", tint: .orange) {
+                alertBanner(
+                    text: banner,
+                    icon: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    identifier: "error-banner"
+                ) {
                     store.errorBanner = nil
                 }
                 Divider()
-            } else if let status = store.statusBanner {
-                alertBanner(text: status, icon: "checkmark.circle.fill", tint: .green) {
-                    store.statusBanner = nil
+            }
+            if let status = store.statusBanner {
+                alertBanner(
+                    text: status,
+                    icon: "checkmark.circle.fill",
+                    tint: .green,
+                    identifier: "status-banner"
+                ) {
+                    store.dismissStatusBanner()
                 }
                 Divider()
             }
 
             if let summary, summary.status == "halted", !isRunning {
-                haltedBanner(summary)
+                HaltedBanner(summary: summary, canResume: detail?.needsWork == true) {
+                    store.resumeSelectedThread()
+                }
+                .id("halted-\(summary.id)-\(summary.lastError ?? "")")
                 Divider()
             } else if let detail, detail.needsWork, !isRunning, detail.summary.status != "applied" {
                 resumeBanner
@@ -50,6 +67,11 @@ struct ThreadView: View {
                 partialText: detail?.partialText ?? "",
                 activeModel: summary?.model ?? store.activeModelForSelectedThread,
                 isRunning: isRunning,
+                selectedEntryId: store.selectedEntryId,
+                reduceMotion: reduceMotion,
+                onSelectEntry: { entryId in
+                    store.selectEntry(entryId)
+                },
                 onFork: { entryId in
                     store.forkThread(fromEntryId: entryId)
                 }
@@ -66,6 +88,17 @@ struct ThreadView: View {
         .navigationTitle(summary?.id ?? "Thread")
         .navigationSubtitle(subtitleText)
         .onAppear { composerFocused = true }
+        .onExitCommand {
+            store.dismissBanners()
+        }
+        .alert("Apply Workspace Changes?", isPresented: $showApplyConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Apply") {
+                Task { await store.applySelectedThread() }
+            }
+        } message: {
+            Text("This writes the isolated worktree changes directly to your checkout.")
+        }
     }
 
     private var subtitleText: String {
@@ -129,7 +162,7 @@ struct ThreadView: View {
 
                 if summary?.hasChanges == true && !isRunning && !isApplied {
                     Button {
-                        Task { await store.applySelectedThread() }
+                        showApplyConfirmation = true
                     } label: {
                         Label("Apply", systemImage: "square.and.arrow.down.on.square")
                     }
@@ -212,6 +245,7 @@ struct ThreadView: View {
         text: String,
         icon: String,
         tint: Color,
+        identifier: String,
         dismiss: @escaping () -> Void
     ) -> some View {
         HStack(alignment: .center, spacing: 8) {
@@ -228,36 +262,7 @@ struct ThreadView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(tint.opacity(0.10))
-    }
-
-    private func haltedBanner(_ summary: UiThreadSummary) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Thread halted")
-                    .font(.callout.weight(.medium))
-                if let err = summary.lastError, !err.isEmpty {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .lineLimit(3)
-                }
-            }
-            Spacer()
-            if detail?.needsWork == true {
-                Button("Resume", systemImage: "play.fill") {
-                    store.resumeSelectedThread()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .accessibilityLabel("Resume Turn")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.10))
+        .accessibilityIdentifier(identifier)
     }
 
     private var resumeBanner: some View {
@@ -301,7 +306,7 @@ struct ThreadView: View {
                     axis: .vertical
                 )
                 .textFieldStyle(.plain)
-                .font(.system(size: 15))
+                .font(.system(size: composerFontSize))
                 .lineLimit(1...8)
                 .focused($composerFocused)
                 .disabled(isApplied)
@@ -396,6 +401,9 @@ private struct TranscriptScrollView: View {
     let partialText: String
     let activeModel: String
     let isRunning: Bool
+    let selectedEntryId: Int64?
+    let reduceMotion: Bool
+    let onSelectEntry: (Int64) -> Void
     let onFork: (Int64) -> Void
 
     var body: some View {
@@ -413,8 +421,13 @@ private struct TranscriptScrollView: View {
                         .padding(.top, 24)
                     }
 
-                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                        TranscriptItemRow(item: item, onFork: onFork)
+                    ForEach(items, id: \.transcriptId) { item in
+                        TranscriptItemRow(
+                            item: item,
+                            selectedEntryId: selectedEntryId,
+                            onSelectEntry: onSelectEntry,
+                            onFork: onFork
+                        )
                     }
 
                     if isRunning {
@@ -430,8 +443,12 @@ private struct TranscriptScrollView: View {
                 .padding(.vertical, 18)
             }
             .onChange(of: items.count) { _, _ in
-                withAnimation(.easeOut(duration: 0.15)) {
+                if reduceMotion {
                     proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                } else {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                    }
                 }
             }
             .onChange(of: partialText.count) { _, _ in
@@ -464,16 +481,19 @@ private struct LiveStreamingRow: View {
 
 private struct TranscriptItemRow: View {
     let item: UiTranscriptItem
+    let selectedEntryId: Int64?
+    let onSelectEntry: (Int64) -> Void
     let onFork: (Int64) -> Void
+    @ScaledMetric(relativeTo: .body) private var messageFontSize: CGFloat = 15
 
     var body: some View {
         switch item {
-        case let .userMessage(entryId, text, mode, queued, modelOverride, _):
+        case let .userMessage(entryId, text, mode, queued, modelOverride, createdMs):
             HStack {
                 Spacer(minLength: 60)
                 VStack(alignment: .trailing, spacing: 4) {
                     Text(text)
-                        .font(.system(size: 15))
+                        .font(.system(size: messageFontSize))
                         .lineSpacing(2)
                         .textSelection(.enabled)
                         .padding(.horizontal, 12)
@@ -495,22 +515,43 @@ private struct TranscriptItemRow: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
+                        if createdMs > 0 {
+                            RelativeTimeText(ms: createdMs)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
             }
+            .overlay(alignment: .leading) {
+                if !queued && selectedEntryId == entryId {
+                    selectedEntryMarker
+                }
+            }
+            .simultaneousGesture(TapGesture().onEnded {
+                if !queued { onSelectEntry(entryId) }
+            })
             .contextMenu {
                 if !queued {
                     Button("Fork From Here") { onFork(entryId) }
                 }
                 Button("Copy") { copyToPasteboard(text) }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("transcript-user-message-\(entryId)")
 
-        case let .assistantMessage(entryId, model, text, interrupted, interruptReason, inputTokens, cachedTokens, outputTokens, _):
+        case let .assistantMessage(entryId, model, text, interrupted, interruptReason, inputTokens, cachedTokens, outputTokens, createdMs):
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text(shortModelName(model))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    if createdMs > 0 {
+                        RelativeTimeText(ms: createdMs)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
 
                     if interrupted {
                         let reasonText = interruptReason.map { "interrupted (\($0))" } ?? "interrupted"
@@ -546,13 +587,33 @@ private struct TranscriptItemRow: View {
                 MarkdownView(text: text)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                if selectedEntryId == entryId {
+                    selectedEntryMarker
+                }
+            }
+            .simultaneousGesture(TapGesture().onEnded {
+                onSelectEntry(entryId)
+            })
             .contextMenu {
                 Button("Fork From Here") { onFork(entryId) }
                 Button("Copy") { copyToPasteboard(text) }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("transcript-assistant-message-\(entryId)")
 
-        case let .toolStep(tool, _):
-            ToolStepCard(tool: tool, onFork: onFork)
+        case let .toolStep(tool, createdMs):
+            ToolStepCard(
+                tool: tool,
+                createdMs: createdMs,
+                isSelected: tool.resultEntryId != nil && selectedEntryId == tool.resultEntryId,
+                onSelect: {
+                    if let resultEntryId = tool.resultEntryId {
+                        onSelectEntry(resultEntryId)
+                    }
+                },
+                onFork: onFork
+            )
 
         case let .notice(_, kind, text, _):
             HStack(spacing: 6) {
@@ -565,7 +626,15 @@ private struct TranscriptItemRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            .accessibilityElement(children: .combine)
         }
+    }
+
+    private var selectedEntryMarker: some View {
+        RoundedRectangle(cornerRadius: 1.5)
+            .fill(Color.accentColor)
+            .frame(width: 3)
+            .accessibilityHidden(true)
     }
 
     private func noticeIcon(_ kind: String) -> String {
@@ -586,19 +655,106 @@ private struct TranscriptItemRow: View {
     }
 }
 
+// MARK: - Halted Thread Banner
+
+private struct HaltedBanner: View {
+    let summary: UiThreadSummary
+    let canResume: Bool
+    let onResume: () -> Void
+    @State private var expanded = false
+
+    private var errorText: String? {
+        guard let err = summary.lastError, !err.isEmpty else { return nil }
+        return err
+    }
+
+    private var isLong: Bool {
+        guard let errorText else { return false }
+        return errorText.count > 300 || errorText.filter({ $0 == "\n" }).count >= 3
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Thread halted")
+                    .font(.callout.weight(.medium))
+                if let errorText {
+                    if expanded {
+                        ScrollView(.vertical) {
+                            Text(errorText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 160)
+                    } else {
+                        Text(errorText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if isLong {
+                        Button(expanded ? "Show Less" : "Show More") {
+                            expanded.toggle()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .accessibilityLabel(expanded ? "Collapse Error Details" : "Expand Error Details")
+                    }
+                }
+            }
+            Spacer()
+            if errorText != nil {
+                Button("Copy Error", systemImage: "doc.on.doc") {
+                    copyToPasteboard(errorText ?? "")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .accessibilityLabel("Copy Error")
+                .help("Copy the halt error")
+            }
+            if canResume {
+                Button("Resume", systemImage: "play.fill", action: onResume)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityLabel("Resume Turn")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.10))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("halted-banner")
+    }
+}
+
 // MARK: - Monospace Tool Card
 
 private struct ToolStepCard: View {
     let tool: UiToolItem
+    let createdMs: Int64
+    let isSelected: Bool
+    let onSelect: () -> Void
     let onFork: (Int64) -> Void
     @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.14)) {
+                    if reduceMotion {
                         expanded.toggle()
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            expanded.toggle()
+                        }
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -621,8 +777,17 @@ private struct ToolStepCard: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(voiceOverLabel)
+                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                .accessibilityHint("Show or hide tool arguments and output")
 
                 Spacer(minLength: 6)
+
+                if createdMs > 0 {
+                    RelativeTimeText(ms: createdMs)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
 
                 if let sha = tool.treeSha, !sha.isEmpty {
                     Text(shortSha(sha))
@@ -689,11 +854,46 @@ private struct ToolStepCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.6)))
+        .overlay(alignment: .leading) {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.accentColor)
+                    .frame(width: 3)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded {
+            if tool.resultEntryId != nil {
+                onSelect()
+            }
+        })
         .contextMenu {
             if let resultEntryId = tool.resultEntryId {
                 Button("Fork From Here") { onFork(resultEntryId) }
             }
             Button("Copy Output") { copyToPasteboard(tool.output) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tool-card-\(tool.callId.isEmpty ? "entry-\(tool.callEntryId)" : tool.callId)")
+    }
+
+    private var voiceOverLabel: String {
+        var parts: [String] = [tool.name, statusSpoken]
+        if let code = tool.exitCode {
+            parts.append("exit \(code)")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private var statusSpoken: String {
+        switch tool.status {
+        case "ok": return "finished"
+        case "error": return "failed"
+        case "unknown": return "outcome unknown"
+        case "running": return "running"
+        case "aborted": return "aborted"
+        default: return tool.status
         }
     }
 
@@ -729,6 +929,7 @@ private struct ToolStepCard: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
             .background(color.opacity(0.14), in: Capsule())
+            .accessibilityHidden(true)
     }
 
     private func compactArgs(_ raw: String) -> String {

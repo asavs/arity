@@ -33,6 +33,26 @@ struct ArityApp: App {
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
                 .disabled(store.selectedSummary?.sourceDir == nil)
+
+                Divider()
+
+                Button("Stop Turn") {
+                    store.stopSelectedThread()
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!store.canStopSelectedThread)
+
+                Button("Resume Turn") {
+                    store.resumeSelectedThread()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!store.canResumeSelectedThread)
+
+                Button("Fork from Selected Entry") {
+                    store.forkSelectedEntry()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(!store.canForkSelectedEntry)
             }
         }
     }
@@ -42,8 +62,19 @@ struct ContentView: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
+        Group {
+            if let initError = store.initError {
+                initFailureView(initError)
+            } else {
+                shell
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+    }
+
+    private var shell: some View {
         @Bindable var store = store
-        NavigationSplitView {
+        return NavigationSplitView {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 210, ideal: 250, max: 340)
         } detail: {
@@ -73,7 +104,9 @@ struct ContentView: View {
                 .help("Providers, API keys, and diagnostics (⌘,)")
             }
         }
-        .sheet(isPresented: $store.showNewThreadSheet) {
+        .sheet(isPresented: $store.showNewThreadSheet, onDismiss: {
+            store.newThreadSheetDismissed()
+        }) {
             NewThreadSheet()
                 .environment(store)
         }
@@ -85,6 +118,29 @@ struct ContentView: View {
             DiffSheet()
                 .environment(store)
         }
+    }
+
+    private func initFailureView(_ message: String) -> some View {
+        VStack(spacing: 14) {
+            ContentUnavailableView(
+                "Arity Couldn't Start",
+                systemImage: "exclamationmark.triangle",
+                description: Text(message)
+            )
+            VStack(spacing: 4) {
+                Text("Data Directory")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text(store.dataDirPath.isEmpty ? "Unknown" : store.dataDirPath)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("init-failure-view")
     }
 
     private var emptyDetail: some View {

@@ -604,11 +604,48 @@ private struct MarkdownBlocksView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                MarkdownBlockView(block: block, listDepth: listDepth)
+            ForEach(MarkdownIdentity.identified(blocks), id: \.id) { entry in
+                MarkdownBlockView(block: entry.block, listDepth: listDepth)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Kind-and-ordinal identities so a block keeps its view state (a code block's
+/// horizontal scroll offset, a table's edge fades) across updates: a block that
+/// grows while streaming keeps the same kind and ordinal, so its view is not
+/// recreated, while a block inserted earlier shifts only same-kind ordinals
+/// after it. Positional `id: \.offset` re-identified every block after any
+/// change, and content hashes reset a growing block on every token.
+private enum MarkdownIdentity {
+    struct Entry {
+        let id: String
+        let block: MarkdownBlock
+    }
+
+    static func identified(_ blocks: [MarkdownBlock]) -> [Entry] {
+        var counts: [String: Int] = [:]
+        return blocks.map { block in
+            let kind = kind(for: block)
+            let ordinal = counts[kind, default: 0]
+            counts[kind] = ordinal + 1
+            return Entry(id: "\(kind)-\(ordinal)", block: block)
+        }
+    }
+
+    private static func kind(for block: MarkdownBlock) -> String {
+        switch block {
+        case .heading: "heading"
+        case .paragraph: "paragraph"
+        case .list: "list"
+        case .quote: "quote"
+        case .code: "code"
+        case .table: "table"
+        case .rule: "rule"
+        case .displayMath: "displayMath"
+        case .displayText: "displayText"
+        }
     }
 }
 
@@ -753,6 +790,7 @@ private struct MarkdownCodeBlock: View {
     let language: String?
     let code: String
     @State private var copied = false
+    @ScaledMetric(relativeTo: .caption) private var codeFontSize: CGFloat = 13
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -784,7 +822,7 @@ private struct MarkdownCodeBlock: View {
 
             ScrollView(.horizontal) {
                 Text(verbatim: code.isEmpty ? " " : code)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.system(size: codeFontSize, design: .monospaced))
                     .lineSpacing(2)
                     .fixedSize(horizontal: true, vertical: true)
                     .padding(10)
@@ -867,6 +905,7 @@ private struct MarkdownTableView: View {
     /// out as a hint to scroll.
     @State private var moreLeading = false
     @State private var moreTrailing = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -900,7 +939,7 @@ private struct MarkdownTableView: View {
             endPoint: edge == .leading ? .leading : .trailing
         )
         .frame(width: 36)
-        .animation(.easeOut(duration: 0.15), value: visible)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: visible)
     }
 
     private func grid(columnWidths: [CGFloat]?) -> some View {
