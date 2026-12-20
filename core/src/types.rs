@@ -57,6 +57,8 @@ pub enum EntryKind {
     RoutesOrdered,
     #[serde(rename = "allowance.configured")]
     AllowanceConfigured,
+    #[serde(rename = "pool.display_ordered")]
+    PoolDisplayOrdered,
     #[serde(rename = "thread.created")]
     ThreadCreated,
     #[serde(rename = "thread.forked")]
@@ -88,6 +90,7 @@ impl EntryKind {
         match self {
             Self::RoutesOrdered => "routes.ordered",
             Self::AllowanceConfigured => "allowance.configured",
+            Self::PoolDisplayOrdered => "pool.display_ordered",
             Self::ThreadCreated => "thread.created",
             Self::ThreadForked => "thread.forked",
             Self::DeliveryQueued => "delivery.queued",
@@ -107,6 +110,7 @@ impl EntryKind {
         match s {
             "routes.ordered" => Ok(Self::RoutesOrdered),
             "allowance.configured" => Ok(Self::AllowanceConfigured),
+            "pool.display_ordered" => Ok(Self::PoolDisplayOrdered),
             "thread.created" => Ok(Self::ThreadCreated),
             "thread.forked" => Ok(Self::ThreadForked),
             "delivery.queued" => Ok(Self::DeliveryQueued),
@@ -353,6 +357,13 @@ pub struct AllowanceSetting {
     pub account: String,
     pub scope: String,
     pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct PoolDisplayOrder {
+    pub plan_id: String,
+    pub pool: String,
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, uniffi::Record)]

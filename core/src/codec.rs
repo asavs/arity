@@ -275,7 +275,7 @@ pub fn normalize_chain(causal_chain: &[Entry]) -> NormalizedPrompt {
             | EntryKind::WorkspaceApplied
             | EntryKind::TurnClaimed
             | EntryKind::ToolCall
-            | EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured | EntryKind::TurnFinished => {}
+            | EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured | EntryKind::PoolDisplayOrdered | EntryKind::TurnFinished => {}
         }
     }
 

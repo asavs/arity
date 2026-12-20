@@ -63,6 +63,47 @@ import Testing
 }
 
 @MainActor
+@Test func localRouteTitlesKeepDistinctWireSuffixes() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    let wires = ["mlx-community/Qwen3.5-4B-MLX-4bit", "qwen3.5-4b"]
+    for name in ["mlx", "studio"] {
+        try client.upsertProvider(name: name, url: "http://localhost:8080/v1", wire: "chat_completions",
+                                  needsKey: false, keyName: name, sessionHeader: nil, models: wires)
+    }
+    store.reloadRoutes()
+    let routes = store.routes(for: "qwen3.5-4b")
+    #expect(Set(routes.map(\.id)).count == 4)
+    for wire in wires {
+        let local = try #require(routes.first { $0.spec == "mlx:\(wire)" })
+        #expect(local.account == "This Mac")
+        #expect(local.displayTitle == "Local server · \(wire)")
+        let custom = try #require(routes.first { $0.spec == "studio:\(wire)" })
+        #expect(custom.displayTitle == "studio · \(wire)")
+    }
+}
+
+@MainActor
+@Test func namedLoopbackServerKeepsItsIdentity() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let store = AppStore(dataDirectory: home.path)
+    let client = try #require(store.client)
+    try client.upsertProvider(name: "studio", url: "http://localhost:9001/v1", wire: "chat_completions",
+                              needsKey: false, keyName: "studio", sessionHeader: nil, models: ["studio-model"])
+    store.providers = try client.listProviders()
+    store.models = try client.availableModels()
+    let studio = try #require(store.accounts.first { $0.id == "studio" })
+    #expect(studio.displayName == "studio")
+    let model = try #require(store.routeCatalog.first { $0.modelId == "studio-model" })
+    #expect(store.routeSummary(model) == "studio")
+    #expect(store.unavailableReason(model) == "studio not reachable")
+    #expect(model.routes.first?.spec == "studio:studio-model")
+}
+
+@MainActor
 @Test func settingsLensGroupsAccountsAndRanksThemPerModel() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }
@@ -89,7 +130,10 @@ import Testing
     #expect(sections.ready.map(\.modelId).prefix(3) == ["o4-mini", "gpt-4.1", "gpt-4.1-mini"])
     #expect(sections.unavailable.first?.modelId == "gpt-6.2-sol")
     let local = try #require(sections.unavailable.first { $0.modelId == "qwen3.5-4b" })
-    #expect(store.unavailableReason(local) == "This Mac not reachable")
+    #expect(store.unavailableReason(local) == "Local server not reachable")
+    #expect(store.routeSummary(local) == "Local server")
+    #expect(local.routes.first?.account == "This Mac")
+    #expect(accounts.first { $0.id == "This Mac" }?.displayName == "Local server")
     #expect(store.unavailableReason(sections.unavailable[0]) == "Sign in needed")
     #expect(store.modelSections(account: "router", query: "").ready.map(\.modelId) == ["gpt-4.1"])
     #expect(store.modelSections(account: nil, query: "MINI").ready.map(\.modelId) == ["o4-mini", "gpt-4.1-mini"])

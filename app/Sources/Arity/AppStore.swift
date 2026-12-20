@@ -32,8 +32,12 @@ final class AppStore {
     var routeCatalog: [UiModelRoutes] = []
     var routePreferences: [String: [RoutePreference]] = [:]
     var allowanceSettings: [AllowanceSetting] = []
+    var poolDisplayOrders: [PoolDisplayOrder] = []
     var routeSaveError: String?
-    var providers: [UiProviderConfig] = []
+    private(set) var seenReadyPlans = Set<String>()
+    var providers: [UiProviderConfig] = [] {
+        didSet { seenReadyPlans.formUnion(providers.filter(\.ready).map(\.planId)) }
+    }
     var rateLimits: [UiRateLimit] = []
     var codexAccount: String?
     var signingInCodex = false
@@ -133,6 +137,7 @@ final class AppStore {
             routePreferences = Dictionary(grouping: saved, by: \.modelId)
         }
         if let settings = try? client.allowanceSettings() { allowanceSettings = settings }
+        if let orders = try? client.poolDisplayOrders() { poolDisplayOrders = orders }
     }
 
     func routes(for model: String) -> [UiPlanRoute] {
@@ -534,15 +539,19 @@ final class AppStore {
         client?.hasKey(keyName: keyName) ?? false
     }
 
-    func setKey(keyName: String, key: String) async {
-        guard let client else { return }
+    @discardableResult
+    func setKey(keyName: String, key: String) async -> Bool {
+        guard let client else { return false }
+        errorBanner = nil
         do {
             try await Task.detached(priority: .userInitiated) {
                 try client.setKey(keyName: keyName, key: key)
             }.value
             await self.refreshSettingsData()
+            return true
         } catch {
             self.errorBanner = error.localizedDescription
+            return false
         }
     }
 

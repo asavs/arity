@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::types::{
     AllowanceSetting, DailyModelUsage, DeliveryMode, DeliveryRow, DeliveryState, Entry, EntryKind, InterruptReason, ProviderConfig,
-    RateLimitRecord, RoutePreference, StoreError, ThreadRow, ThreadStatus, TokenUsage, ToolCallItem,
+    PoolDisplayOrder, RateLimitRecord, RoutePreference, StoreError, ThreadRow, ThreadStatus, TokenUsage, ToolCallItem,
     ToolReceiptStatus, WireCodec, now_ms,
 };
 
@@ -353,6 +353,22 @@ impl Store {
 
     pub fn set_allowance(&mut self, setting: AllowanceSetting, request_id: &str) -> Result<(), StoreError> {
         self.append_picker_intent(EntryKind::AllowanceConfigured, json!(setting), request_id)
+    }
+
+    pub fn set_pool_display_order(&mut self, order: PoolDisplayOrder, request_id: &str) -> Result<(), StoreError> {
+        if order.plan_id.is_empty() || !matches!(order.pool.as_str(), "small" | "standard")
+            || order.models.iter().collect::<HashSet<_>>().len() != order.models.len()
+        {
+            return Err(StoreError::ProtocolViolation("Invalid pool display order".into()));
+        }
+        self.append_picker_intent(EntryKind::PoolDisplayOrdered, json!(order), request_id)
+    }
+
+    pub fn pool_display_orders(&self) -> Result<Vec<PoolDisplayOrder>, StoreError> {
+        collect_rows(&self.conn, "SELECT body FROM entries WHERE id IN (
+                SELECT MAX(id) FROM entries WHERE kind = 'pool.display_ordered'
+                GROUP BY json_extract(body,'$.plan_id'), json_extract(body,'$.pool')) ORDER BY id",
+            [], |row| serde_json::from_str(&row.get::<_, String>(0)?).map_err(|e| sql_conv_err(0, Box::new(e))))
     }
 
     fn append_picker_intent(&mut self, kind: EntryKind, body: Value, request_id: &str) -> Result<(), StoreError> {
@@ -992,7 +1008,7 @@ fn apply_entry_to_projections(tx: &Transaction<'_>, entry: &Entry) -> Result<(),
                     params![model, route.provider, rank as i64, route.enabled])?;
             }
         }
-        EntryKind::AllowanceConfigured => {} // Read directly from the event log.
+        EntryKind::AllowanceConfigured | EntryKind::PoolDisplayOrdered => {} // Read directly from the event log.
         EntryKind::ThreadCreated | EntryKind::ThreadForked => {
             let model = json_opt_str(&entry.body, "model").unwrap_or_default();
             let base_tree_sha = json_opt_str(&entry.body, "base_tree_sha");
@@ -1465,6 +1481,33 @@ mod tests {
         assert_eq!(limits[0].remaining, 420);
         assert_eq!(store.list_route_limits().unwrap(), [("test-model".into(), limits[0].clone())]);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pool_display_order_replays_independently_of_routes_and_allowances() {
+        let (dir, mut store) = temp_store();
+        let order = |plan: &str, pool: &str, models: &[&str]| PoolDisplayOrder {
+            plan_id: plan.into(), pool: pool.into(), models: models.iter().map(|s| s.to_string()).collect(),
+        };
+        let original = order("a", "small", &["one", "two"]);
+        let updated = order("a", "small", &["two", "one"]);
+        let standard = order("a", "standard", &["three"]);
+        let other = order("b", "small", &["two"]);
+        store.set_pool_display_order(original.clone(), "pool-1").unwrap();
+        store.set_pool_display_order(standard.clone(), "pool-2").unwrap();
+        store.set_pool_display_order(other.clone(), "pool-3").unwrap();
+        store.set_pool_display_order(updated.clone(), "pool-4").unwrap();
+        assert!(store.set_pool_display_order(order("a", "small", &["one", "one"]), "pool-bad").is_err());
+        drop(store);
+        let mut store = Store::open(&dir).unwrap();
+        store.set_pool_display_order(original, "pool-1").unwrap();
+        let expected = [standard, other, updated];
+        assert_eq!(store.pool_display_orders().unwrap(), expected);
+        store.rebuild_projections().unwrap();
+        assert_eq!(store.pool_display_orders().unwrap(), expected);
+        assert!(store.list_route_preferences().unwrap().is_empty());
+        assert!(store.list_allowances().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

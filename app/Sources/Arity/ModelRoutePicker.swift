@@ -3,6 +3,10 @@ import SwiftUI
 
 extension UiPlanRoute: Identifiable {
     public var id: String { preferenceKey }
+    var displayTitle: String {
+        guard title == account || title.hasPrefix("\(account) · ") else { return title }
+        return Account.displayName(for: account) + title.dropFirst(account.count)
+    }
     var selected: UiModelOption { endpoints.first { $0.spec == spec } ?? endpoints[0] }
 }
 
@@ -43,38 +47,27 @@ struct ModelRoutePicker: View {
     }
 }
 
-/// One model's routes in send order, shown when its row is expanded in Settings. Drag handles
-/// appear only where there is something to reorder, and wire pickers only where a route has
-/// more than one wire.
 struct RouteOrderList: View {
     @Environment(AppStore.self) private var store
     let model: String
     @State private var dragOrder: [UiPlanRoute]?
     @GestureState private var dragging: String?
-    @FocusState private var focusedHandle: String?
+    @State private var hoveredRow: String?
     @State private var bounds: [String: CGRect] = [:]
+    @State private var details: String?
 
     private var routes: [UiPlanRoute] { store.routes(for: model) }
 
-    private var next: UiPlanRoute? {
-        (dragOrder ?? routes).first { $0.ready && $0.enabled }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if routes.count > 1 {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("New chats use").foregroundStyle(.secondary)
-                    Text(next?.title ?? "Enable a connected route to send")
-                        .fontWeight(.medium)
-                }
-                .font(.callout)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Text("Plan priority").fontWeight(.medium).frame(width: 318, alignment: .leading)
+                Text("Remaining").font(.callout).foregroundStyle(.secondary)
             }
+            .padding(.top, 12).frame(height: 52)
             ForEach(dragOrder ?? routes) { route in
+                Divider()
                 row(route).id(route.modelId + "/" + route.id)
-            }
-            if let error = store.routeSaveError {
-                Text(error).font(.caption).foregroundStyle(.red)
             }
         }
         .onChange(of: dragging) { _, source in
@@ -85,93 +78,169 @@ struct RouteOrderList: View {
     private func row(_ route: UiPlanRoute) -> some View {
         let enabled = route.enabled
         let group = routes.filter { $0.enabled == enabled }
-        let title = route.title
+        let title = route.displayTitle
         return HStack(alignment: .center, spacing: 8) {
             if group.count > 1 {
                 handle(route, in: group, title: title)
-            } else if routes.count > 1 {
+            } else {
                 Color.clear.frame(width: 24, height: 1)
             }
+            BrandMark(name: route.account)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).fontWeight(.medium)
-                Text(route.ready ? route.allowance : store.blocker(route))
-                    .font(.caption).foregroundStyle(.secondary)
-                if route.endpoints.count > 1 {
-                    WirePicker(route: route, routes: routes)
+                PlanName(title: title, kind: store.planKind(for: route))
+                    .font(.body.weight(.medium)).foregroundStyle(Color.primary)
+                if !enabled {
+                    Text("Off")
+                } else if !route.ready {
+                    Text(store.blocker(route))
+                } else if route.meters.count == 1, let meter = route.meters.first {
+                    Text(meter.caption)
+                } else if route.meters.isEmpty {
+                    Text(route.allowance)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Toggle("Use \(title) for \(route.modelId)", isOn: Binding(get: { enabled }, set: { on in
-                guard enabled != on else { return }
-                var ordered = routes.filter { $0.id != route.id }
-                let index = on ? ordered.firstIndex { !$0.enabled } ?? ordered.endIndex : ordered.endIndex
-                ordered.insert(route, at: index)
-                store.saveRoutes(ordered, toggled: route)
-            }))
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .labelsHidden()
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .frame(width: 254, alignment: .leading)
+            if route.meters.isEmpty {
+                let style = PlanStyle(route.title)
+                RemainingBar(meter: nil, color: style.color).frame(maxWidth: style.width)
+                Spacer(minLength: 0)
+                Text("Not reported").font(.callout).foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(route.meters, id: \.id) { meter in
+                        HStack {
+                            let style = PlanStyle(route.title)
+                            RemainingBar(meter: meter, color: style.color).frame(maxWidth: style.width)
+                            Spacer(minLength: 0)
+                            if route.meters.count > 1 { Text(meter.caption).foregroundStyle(.secondary) }
+                            Text(meter.remainingText).monospacedDigit().fixedSize()
+                        }
+                    }
+                }
+                .font(.callout)
+            }
+            Button { details = route.id } label: {
+                Image(systemName: "info.circle").foregroundStyle(.secondary).frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(title) details and settings")
+            .popover(isPresented: Binding(get: { details == route.id }, set: { if !$0 { details = nil } })) {
+                routeDetails(route)
+            }
         }
+        .padding(.vertical, 10)
+        .frame(minHeight: 70)
+        .background(dragging == route.id ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
         .opacity(enabled ? 1 : 0.6)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { hoveredRow = route.id } else if hoveredRow == route.id { hoveredRow = nil }
+        }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bounds[route.id] = $0 }
     }
 
-    private func handle(_ route: UiPlanRoute, in group: [UiPlanRoute], title: String) -> some View {
-        let enabled = route.enabled
-        return VStack(spacing: 2) {
-            ForEach(0..<3) { _ in
-                HStack(spacing: 2) {
-                    ForEach(0..<3) { _ in Circle().frame(width: 3, height: 3) }
-                }
+    private func routeDetails(_ route: UiPlanRoute) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("Use \(route.displayTitle) for \(model)", isOn: Binding(get: { route.enabled }, set: { on in
+                guard route.enabled != on else { return }
+                var ordered = routes.filter { $0.id != route.id }
+                let index = on ? ordered.firstIndex { !$0.enabled } ?? ordered.endIndex : ordered.endIndex
+                ordered.insert(route, at: index)
+                details = nil
+                store.saveRoutes(ordered, toggled: route)
+            }))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            Text(route.allowance).font(.callout).foregroundStyle(.secondary)
+            if route.endpoints.count > 1 {
+                WirePicker(route: route, routes: routes)
+            }
+            if !route.meters.isEmpty {
+                Divider()
+                MeterList(meters: route.meters, style: PlanStyle(route.title))
             }
         }
-        .foregroundStyle(.secondary)
-        .frame(width: 24, height: 32)
-        .contentShape(Rectangle())
-        .focusable()
-        .focused($focusedHandle, equals: route.id)
-        .onKeyPress(.upArrow) { step(route, in: group, by: -1); return .handled }
-        .onKeyPress(.downArrow) { step(route, in: group, by: 1); return .handled }
+        .frame(width: 310, alignment: .leading)
+        .padding(16)
+    }
+
+    private func handle(_ route: UiPlanRoute, in group: [UiPlanRoute], title: String) -> some View {
+        let items = group.map(\.id)
+        return ReorderGrip(title: title, items: items, item: route.id,
+                           active: hoveredRow == route.id || dragging == route.id,
+                           hint: "Drag or use ↑/↓ to reorder \(title)") { target in
+            guard let entry = store.routeCatalog.first(where: { $0.modelId == model }),
+                  let ordered = entry.moving(route.id, to: target) else { return }
+            store.saveRoutes(ordered)
+        }
         .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
             .updating($dragging) { _, state, _ in state = route.id }
             .onChanged { drag in
                 var ordered = dragOrder ?? routes
-                guard let from = ordered.firstIndex(of: route),
-                      let to = ordered.indices.first(where: { i in
-                          guard ordered[i].enabled == enabled,
-                                let frame = bounds[ordered[i].id],
-                                frame.minY...frame.maxY ~= drag.location.y else { return false }
-                          return i < from && drag.location.y <= frame.midY ||
-                                 i > from && drag.location.y >= frame.midY
-                      }) else { return }
+                let current = ordered.filter { $0.enabled == route.enabled }.map(\.id)
+                guard let target = reorderTarget(route.id, in: current, bounds: bounds, y: drag.location.y),
+                      let from = ordered.firstIndex(where: { $0.id == route.id }),
+                      let to = ordered.firstIndex(where: { $0.id == target }) else { return }
                 ordered.insert(ordered.remove(at: from), at: to)
                 dragOrder = ordered
             }
             .onEnded { _ in
-                if let dragOrder, dragOrder != routes { store.saveRoutes(dragOrder) }
+                if let dragOrder, dragOrder.map(\.id) != routes.map(\.id) { store.saveRoutes(dragOrder) }
                 dragOrder = nil
             })
-        .accessibilityLabel("Reorder \(title)")
-        .help("Drag or use ↑/↓ to reorder \(title)")
-        .contextMenu {
-            ForEach([-1, 1], id: \.self) { offset in
-                Button(offset < 0 ? "Move Up" : "Move Down") {
-                    step(route, in: group, by: offset)
+    }
+}
+
+func reorderTarget(_ item: String, in items: [String], bounds: [String: CGRect], y: CGFloat) -> String? {
+    guard let from = items.firstIndex(of: item) else { return nil }
+    for (index, id) in items.enumerated() {
+        guard let frame = bounds[id], frame.minY...frame.maxY ~= y else { continue }
+        if index < from && y <= frame.midY || index > from && y >= frame.midY { return id }
+    }
+    return nil
+}
+
+struct ReorderGrip: View {
+    let title: String
+    let items: [String]
+    let item: String
+    let active: Bool
+    let hint: String
+    let move: (String) -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ForEach(0..<3) { _ in
+                HStack(spacing: 2) {
+                    ForEach(0..<2) { _ in Circle().frame(width: 3, height: 3) }
                 }
-                .disabled(offset < 0 ? route == group.first : route == group.last)
             }
         }
-        .accessibilityAdjustableAction { direction in
-            step(route, in: group, by: direction == .increment ? -1 : 1)
+        .foregroundStyle(.secondary)
+        .opacity(active || focused || contrast == .increased ? 1 : 0.32)
+        .frame(width: 24, height: 32)
+        .contentShape(Rectangle())
+        .focusable()
+        .focused($focused)
+        .onKeyPress(.upArrow) { step(-1); return .handled }
+        .onKeyPress(.downArrow) { step(1); return .handled }
+        .accessibilityLabel("Reorder \(title)")
+        .accessibilityHint(hint)
+        .help(hint)
+        .contextMenu {
+            Button("Move Up") { step(-1) }.disabled(items.first == item)
+            Button("Move Down") { step(1) }.disabled(items.last == item)
         }
+        .accessibilityAdjustableAction { step($0 == .increment ? -1 : 1) }
     }
 
-    private func step(_ route: UiPlanRoute, in group: [UiPlanRoute], by offset: Int) {
-        guard let index = group.firstIndex(of: route), group.indices.contains(index + offset),
-              let from = routes.firstIndex(of: route), let to = routes.firstIndex(of: group[index + offset]) else { return }
-        var ordered = routes
-        ordered.insert(ordered.remove(at: from), at: to)
-        store.saveRoutes(ordered)
+    private func step(_ offset: Int) {
+        guard let index = items.firstIndex(of: item), items.indices.contains(index + offset) else { return }
+        move(items[index + offset])
     }
 }
 
@@ -201,52 +270,8 @@ private struct WirePicker: View {
                     ? " · " + endpoint.provider : "")).tag(endpoint.spec)
             }
         }
-        .pickerStyle(.segmented)
+        .pickerStyle(.menu)
         .controlSize(.small)
-        .fixedSize()
-    }
-}
-
-/// Usage windows as bars: locally counted daily tokens and windows the provider reported.
-struct MeterList: View {
-    let meters: [UiMeter]
-
-    private func compact(_ value: UInt64) -> String {
-        Int(clamping: value).formatted(.number.notation(.compactName))
-    }
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 10)) { clock in
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(meters, id: \.id) { meter in
-                    let counted = meter.source == "arity"
-                    let reset = meter.resetsAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-                    VStack(alignment: .leading, spacing: 2) {
-                        if meter.limit > 0 {
-                            ProgressView(value: Double(min(meter.used, meter.limit)), total: Double(meter.limit))
-                                .controlSize(.small)
-                                .accessibilityLabel(counted ? "Daily token usage in Arity" : meter.label)
-                        }
-                        if counted {
-                            let pool = meter.id.split(separator: ":").last.map { " · \($0)" } ?? ""
-                            Text("\(compact(meter.used)) / \(compact(meter.limit)) daily tokens\(pool) · resets 00:00 UTC")
-                                .help("Counted locally across models in this pool. OpenAI decides which requests qualify.")
-                        } else {
-                            let amount = meter.unit == "percent"
-                                ? "\((Double(meter.used) * 100 / Double(max(meter.limit, 1))).formatted(.number.precision(.fractionLength(0))))% used"
-                                : "\(compact(meter.used)) / \(compact(meter.limit))"
-                            HStack {
-                                Text("\(meter.label) · \(amount)")
-                                Spacer()
-                                Text(reset.map { $0 <= clock.date ? "Reset passed" : "Resets \($0.formatted(date: .omitted, time: .shortened))" } ?? "")
-                            }
-                            .help(meter.observedMs.map { "Last reported \(Date(timeIntervalSince1970: Double($0) / 1000).formatted())" } ?? "")
-                        }
-                    }
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                }
-            }
-        }
+        .frame(maxWidth: 230, alignment: .leading)
     }
 }

@@ -977,7 +977,7 @@ fn summarize_entry(entry: &Entry) -> String {
             entry.body["owner_pid"].as_i64().unwrap_or(0),
             entry.body["stale_pgid"],
         ),
-        EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured => entry.kind.as_str().into(),
+        EntryKind::RoutesOrdered | EntryKind::AllowanceConfigured | EntryKind::PoolDisplayOrdered => entry.kind.as_str().into(),
         EntryKind::TurnFinished => format!(
             "status={} reason={} error={}",
             entry.body["status"].as_str().unwrap_or("-"),
